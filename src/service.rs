@@ -431,8 +431,9 @@ impl McpService {
     }
 
     /// Like [`Self::handle_request`], but returns `Err(McpError::Unauthorized)`
-    /// when authentication fails (or `Err(McpError::Forbidden)` when a valid
-    /// credential lacks a scope the authentication step requires), before
+    /// when authentication fails (or `Err(McpError::InsufficientScope)` /
+    /// `Err(McpError::Forbidden)` when a valid credential lacks a scope the
+    /// authentication step requires), before
     /// anything is dispatched (notifications included). All other errors stay
     /// JSON-RPC error responses. Per-tool/resource/prompt scope checks are
     /// *not* part of this: they remain JSON-RPC `-32003` errors.
@@ -447,7 +448,11 @@ impl McpService {
         let outcome = match authenticate(&self.config.auth, headers, &request.method).await {
             // Authentication-step failures (no/invalid credentials, or a valid
             // credential lacking a required scope) surface to the transport.
-            Err(e @ (McpError::Unauthorized(_) | McpError::Forbidden(_))) => return Err(e),
+            Err(
+                e @ (McpError::Unauthorized(_)
+                | McpError::Forbidden(_)
+                | McpError::InsufficientScope(_)),
+            ) => return Err(e),
             Err(e) => Err(e),
             Ok(ctx) => {
                 self.dispatch_method(&request.method, request.params, &ctx)
@@ -492,9 +497,18 @@ impl McpService {
         Some(encode_response(response))
     }
 
-    /// Like [`Self::handle_bytes`], but returns `Err(McpError::Unauthorized)`
-    /// when authentication fails, **before** any dispatch (notifications
-    /// included), so the transport can answer HTTP `401`.
+    /// Like [`Self::handle_bytes`], but surfaces authentication-step failures
+    /// as errors, **before** any dispatch (notifications included), so the
+    /// transport can answer with an HTTP status:
+    ///
+    /// - `Err(McpError::Unauthorized)` — no or invalid credentials (`401`);
+    /// - `Err(McpError::InsufficientScope)` — a valid credential lacking
+    ///   scopes the authentication step requires (`403`,
+    ///   `insufficient_scope`); a `Custom` authenticator may return
+    ///   `Err(McpError::Forbidden)` for the same effect.
+    ///
+    /// Per-tool/resource/prompt scope denials are not errors here; they stay
+    /// JSON-RPC `-32003` responses.
     pub async fn handle_bytes_checked(
         &self,
         body: &[u8],

@@ -119,7 +119,8 @@ impl McpController {
     ///   `Authorization` header or any credential header the configured method
     ///   reads (e.g. an `ApiTokenAuth` custom header); a `Custom`
     ///   authenticator is opaque and only `Authorization` is considered.
-    /// - [`McpError::Forbidden`] → `403` with `error="insufficient_scope"` and
+    /// - [`McpError::InsufficientScope`] (or a `Custom` authenticator's
+    ///   [`McpError::Forbidden`]) → `403` with `error="insufficient_scope"` and
     ///   the required `scope`, so OAuth clients step up instead of discarding
     ///   a valid token.
     ///
@@ -145,11 +146,15 @@ impl McpController {
                 }
                 401
             }
-            McpError::Forbidden(_) => {
+            McpError::Forbidden(_) | McpError::InsufficientScope(_) => {
                 params.push(r#"error="insufficient_scope""#.to_string());
-                let required = config.auth.method.required_scopes();
-                if !required.is_empty() {
-                    params.push(format!(r#"scope="{}""#, quote_escape(&required.join(" "))));
+                // Name exactly what the method that rejected the token needs.
+                // A `Custom` authenticator's `Forbidden` carries no scopes.
+                match error {
+                    McpError::InsufficientScope(required) if !required.is_empty() => {
+                        params.push(format!(r#"scope="{}""#, quote_escape(&required.join(" "))));
+                    }
+                    _ => {}
                 }
                 403
             }
@@ -930,6 +935,37 @@ mod tests {
     }
 
     /// Per-tool authorization stays a JSON-RPC -32003 with HTTP 200.
+    #[tokio::test]
+    async fn any_of_403_names_only_the_failing_alternatives_scopes() {
+        use crate::auth::{JwtAuth, McpAuthMethod};
+        let config = McpConfig::new(
+            McpAuthConfig::any_of(vec![
+                McpAuthMethod::ApiToken(
+                    ApiTokenAuth::new()
+                        .with_tokens(vec!["secret-token"])
+                        .with_granted_scopes(["other"])
+                        .with_scopes(["crm:read"]),
+                ),
+                McpAuthMethod::Jwt(
+                    JwtAuth::new()
+                        .with_secret("Zq3v9Lw2Rk8Xp1Tn6Yb4Hc7Md0Fs5Gj2Ab")
+                        .with_scopes(["crm:admin"]),
+                ),
+            ])
+            .allow_init_unauthenticated(false),
+        );
+        let controller = McpController::with_config(config);
+        let mut req = post_request(INIT);
+        req.headers
+            .insert("Authorization", "Bearer secret-token".to_string());
+        let resp = controller.handle_request(req).await.unwrap();
+        assert_eq!(resp.status, 403);
+        assert_eq!(
+            www_authenticate(&resp),
+            r#"Bearer error="insufficient_scope", scope="crm:read""#
+        );
+    }
+
     #[tokio::test]
     async fn per_tool_scope_denial_stays_jsonrpc_200() {
         let controller = McpController::with_config(McpConfig::new(

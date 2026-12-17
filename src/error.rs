@@ -44,6 +44,13 @@ pub enum McpError {
     /// prompt requires.
     #[error("Forbidden: {0}")]
     Forbidden(String),
+
+    /// A valid credential lacks scopes the *authentication step* requires
+    /// (HTTP `403` with `WWW-Authenticate: Bearer error="insufficient_scope"`
+    /// naming exactly these scopes). Per-tool/resource/prompt denials use
+    /// [`McpError::Forbidden`] instead.
+    #[error("Forbidden: insufficient scopes, required: {}", .0.join(" "))]
+    InsufficientScope(Vec<String>),
 }
 
 impl McpError {
@@ -60,7 +67,7 @@ impl McpError {
             McpError::PromptNotFound(_) => -32002,
             McpError::ToolExecutionFailed(_) => -32000,
             McpError::Serialization(_) => -32700,
-            McpError::Forbidden(_) => -32003,
+            McpError::Forbidden(_) | McpError::InsufficientScope(_) => -32003,
             McpError::Unauthorized(_) => -32001,
         }
     }

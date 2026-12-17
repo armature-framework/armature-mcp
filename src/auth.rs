@@ -84,33 +84,6 @@ impl McpAuthMethod {
         }
     }
 
-    /// Scopes the authentication step itself requires (union across `AnyOf`
-    /// alternatives). Used for the `scope` parameter of a `403`
-    /// `insufficient_scope` challenge. A `Custom` authenticator is opaque and
-    /// contributes none.
-    pub fn required_scopes(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut add = |scopes: &[String]| {
-            for s in scopes {
-                if !out.contains(s) {
-                    out.push(s.clone());
-                }
-            }
-        };
-        match self {
-            Self::ApiToken(a) => add(&a.required_scopes),
-            Self::Jwt(a) => add(&a.required_scopes),
-            Self::OAuth2(a) => add(&a.required_scopes),
-            Self::AnyOf(methods) => {
-                for m in methods {
-                    add(&m.required_scopes());
-                }
-            }
-            Self::InsecureNone | Self::Custom(_) => {}
-        }
-        out
-    }
-
     /// Names of the request headers this method reads credentials from, so a
     /// transport can tell "no credentials" from "rejected credentials".
     /// `Authorization` for everything except an `ApiTokenAuth` with a custom
@@ -763,10 +736,7 @@ impl McpAuthConfig {
 /// A valid credential that lacks a scope the authentication step requires
 /// (HTTP `403`, `insufficient_scope`). Never mentions the token.
 fn insufficient_scope(required: &[String]) -> McpError {
-    McpError::Forbidden(format!(
-        "Insufficient scopes, required: {}",
-        required.join(" ")
-    ))
+    McpError::InsufficientScope(required.to_vec())
 }
 
 fn authorize_scopes(
@@ -2269,7 +2239,7 @@ mod tests {
         let err = authenticate(&config, &bearer_headers("good"), "tools/call")
             .await
             .unwrap_err();
-        assert!(matches!(err, McpError::Forbidden(_)), "{err:?}");
+        assert!(matches!(err, McpError::InsufficientScope(_)), "{err:?}");
         assert_eq!(err.to_error_code(), -32003);
         // A wrong token is still a 401-class failure.
         assert!(matches!(
@@ -2287,7 +2257,7 @@ mod tests {
             .with_scopes(["mcp:write"]);
         assert!(matches!(
             authenticate_jwt(&auth, &bearer_headers(&token)).await,
-            Err(McpError::Forbidden(_))
+            Err(McpError::InsufficientScope(_))
         ));
         // Wrong issuer AND missing scope: the token is not valid, so 401.
         let auth = auth.with_issuer("someone-else");
@@ -2342,6 +2312,5 @@ mod tests {
             McpAuthMethod::Jwt(JwtAuth::new().with_scopes(["a", "b"])),
         ]);
         assert_eq!(m.credential_headers(), ["Authorization", "X-API-Key"]);
-        assert_eq!(m.required_scopes(), ["a", "b"]);
     }
 }
