@@ -470,6 +470,34 @@ pub struct ResourcesListResult {
     pub next_cursor: Option<String>,
 }
 
+/// MCP resource template (RFC 6570 URI template for parameterized resources)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceTemplateDefinition {
+    /// URI template, e.g. `crm://contacts/{id}`.
+    pub uri_template: String,
+    /// Programmatic name of the template.
+    pub name: String,
+    /// Human-readable display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What the template represents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// MIME type of resources matching the template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// `resources/templates/list` result
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceTemplatesListResult {
+    pub resource_templates: Vec<ResourceTemplateDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 /// Resource read parameters
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceReadParams {

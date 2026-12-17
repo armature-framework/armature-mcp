@@ -310,6 +310,8 @@ pub struct McpService {
     /// Lazily-computed, merged & sorted cache of resource definitions
     /// (registry and providers together, registry-precedence deduped by uri).
     merged_resources_cache: OnceLock<Vec<ResourceDefinition>>,
+    /// Lazily-computed, merged & sorted cache of resource templates
+    merged_templates_cache: OnceLock<Vec<ResourceTemplateDefinition>>,
 }
 
 /// Try a sequence of provider calls (each an expression awaiting a provider,
@@ -369,6 +371,7 @@ impl McpService {
             prompt_providers: Vec::new(),
             merged_tools_cache: OnceLock::new(),
             merged_resources_cache: OnceLock::new(),
+            merged_templates_cache: OnceLock::new(),
             merged_prompts_cache: OnceLock::new(),
         }
     }
@@ -549,6 +552,7 @@ impl McpService {
             "tools/list" => self.handle_tools_list(params, auth_context),
             "tools/call" => self.handle_tools_call(params, auth_context).await,
             "resources/list" => self.handle_resources_list(params, auth_context),
+            "resources/templates/list" => self.handle_templates_list(params, auth_context),
             "resources/read" => self.handle_resources_read(params, auth_context).await,
             "prompts/list" => self.handle_prompts_list(params, auth_context),
             "prompts/get" => self.handle_prompts_get(params, auth_context).await,
@@ -702,6 +706,43 @@ impl McpService {
                 self.resource_registry.list_resources(),
                 self.resource_providers.iter().flat_map(|p| p.resources()),
                 |r| r.uri.as_str(),
+            )
+        })
+    }
+
+    /// Handle resources/templates/list request
+    fn handle_templates_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
+        let cursor = parse_list_cursor(params)?;
+
+        let visible: Vec<&ResourceTemplateDefinition> = self
+            .merged_templates()
+            .iter()
+            .filter(|t| self.config.auth.permits_resource(auth, &t.uri_template))
+            .collect();
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
+            t.uri_template.as_str()
+        });
+        let resource_templates: Vec<ResourceTemplateDefinition> =
+            page.into_iter().cloned().collect();
+
+        let result = ResourceTemplatesListResult {
+            resource_templates,
+            next_cursor,
+        };
+
+        serde_json::to_value(result).map_err(McpError::from)
+    }
+
+    /// Build (or fetch the cached) merged, sorted, deduped list of resource
+    /// templates from all providers (first registered wins on collision).
+    fn merged_templates(&self) -> &[ResourceTemplateDefinition] {
+        self.merged_templates_cache.get_or_init(|| {
+            merge_dedup_sorted(
+                Vec::new(),
+                self.resource_providers
+                    .iter()
+                    .flat_map(|p| p.resource_templates()),
+                |t| t.uri_template.as_str(),
             )
         })
     }
@@ -1354,6 +1395,123 @@ mod tests {
         assert!(response.error.is_none());
         let result: ResourcesListResult = serde_json::from_value(response.result.unwrap()).unwrap();
         assert!(result.resources.iter().any(|r| r.uri == "echo://resource"));
+    }
+
+    struct ContactTemplateProvider;
+
+    #[async_trait::async_trait]
+    impl McpResourceProvider for ContactTemplateProvider {
+        fn resources(&self) -> Vec<ResourceDefinition> {
+            vec![]
+        }
+
+        fn resource_templates(&self) -> Vec<ResourceTemplateDefinition> {
+            vec![
+                ResourceTemplateDefinition {
+                    uri_template: "crm://contacts/{id}".to_string(),
+                    name: "contact".to_string(),
+                    title: Some("Contact".to_string()),
+                    description: None,
+                    mime_type: Some("application/json".to_string()),
+                },
+                ResourceTemplateDefinition {
+                    uri_template: "crm://accounts/{id}".to_string(),
+                    name: "account".to_string(),
+                    title: None,
+                    description: None,
+                    mime_type: None,
+                },
+            ]
+        }
+
+        async fn read_resource(
+            &self,
+            _auth: &McpAuthContext,
+            uri: &str,
+        ) -> Result<ResourceContent> {
+            if uri.starts_with("crm://contacts/") {
+                Ok(ResourceContent::text(uri, "contact body"))
+            } else {
+                Err(McpError::ResourceNotFound(uri.to_string()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn templates_list_returns_provider_templates() {
+        let service = test_service()
+            .with_resource_provider(Arc::new(EchoResourceProvider))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("resources/templates/list"),
+                    &empty_headers(),
+                )
+                .await,
+        );
+
+        assert!(response.error.is_none());
+        let value = response.result.unwrap();
+        assert!(value.get("nextCursor").is_none());
+        assert_eq!(
+            value["resourceTemplates"][0]["uriTemplate"],
+            "crm://accounts/{id}"
+        );
+        assert_eq!(
+            value["resourceTemplates"][1]["uriTemplate"],
+            "crm://contacts/{id}"
+        );
+        assert_eq!(
+            value["resourceTemplates"][1]["mimeType"],
+            "application/json"
+        );
+        assert_eq!(value["resourceTemplates"][1]["title"], "Contact");
+        let result: ResourceTemplatesListResult = serde_json::from_value(value).unwrap();
+        assert_eq!(result.resource_templates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn templates_list_is_filtered_by_scope_and_anonymous_allowed() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["mcp:read"]),
+        )
+        .allow_list_unauthenticated(true)
+        .require_resource_scopes("crm://contacts/{id}", ["crm:read"]);
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+
+        for headers in [bearer("reader"), empty_headers()] {
+            let response = expect_response(
+                service
+                    .handle_request(JsonRpcRequest::new("resources/templates/list"), &headers)
+                    .await,
+            );
+            let result: ResourceTemplatesListResult =
+                serde_json::from_value(response.result.unwrap()).unwrap();
+            let uris: Vec<_> = result
+                .resource_templates
+                .iter()
+                .map(|t| t.uri_template.as_str())
+                .collect();
+            assert_eq!(uris, vec!["crm://accounts/{id}"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn templated_uri_read_reaches_provider() {
+        let service = test_service().with_resource_provider(Arc::new(ContactTemplateProvider));
+        let request = JsonRpcRequest::new("resources/read")
+            .with_params(serde_json::json!({ "uri": "crm://contacts/123" }));
+
+        let response = expect_response(service.handle_request(request, &empty_headers()).await);
+
+        assert!(response.error.is_none());
+        let result: ResourceReadResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert_eq!(result.contents[0].uri, "crm://contacts/123");
     }
 
     #[tokio::test]

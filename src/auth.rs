@@ -811,7 +811,9 @@ pub async fn authenticate(
         "initialize" | "ping" if config.allow_init_unauthenticated => {
             return Ok(McpAuthContext::default());
         }
-        "tools/list" | "resources/list" if config.allow_list_unauthenticated => {
+        "tools/list" | "resources/list" | "resources/templates/list"
+            if config.allow_list_unauthenticated =>
+        {
             return Ok(McpAuthContext::default());
         }
         _ => {}
