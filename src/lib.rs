@@ -147,8 +147,12 @@
 //! templates via `resources/templates/list`. A scope requirement keyed by a
 //! template also guards concrete reads that match it, and fails closed on any
 //! URI starting with the template's literal prefix (the text before the first
-//! `{`; the scheme compares case-insensitively), so `crm://contacts/1/` or
-//! `CRM://contacts/1` need the scope too. A template with an empty prefix
+//! `{`; plain string prefix, not segment-bounded; only the scheme compares
+//! case-insensitively, and with no scheme the prefix is case-sensitive), so
+//! `crm://contacts/1/` or `CRM://contacts/1` need the scope too. Consequently
+//! `crm://c{id}` also guards `crm://companies/1`, and a nested template such
+//! as `crm://contacts/{id}/notes` also requires the scope of its parent
+//! `crm://contacts/{id}`. A template with an empty prefix
 //! applies to every URI. Providers should still serve only exact expansions
 //! of their templates and reject anything else in `read_resource`.
 //!

@@ -35,6 +35,7 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Changed
 
+- `POST /mcp` answers `503` (JSON-RPC `-32603`, `id: null`) for a notification whose authentication failed for a non-credential reason, and `initialize` is exempt from the `MCP-Protocol-Version` check (the echoed header value in the `400` message is truncated to 64 characters).
 - The protected-resource metadata route checks only `Host` (not `Origin`) and sends `Access-Control-Allow-Origin: *`, so browser-based clients can read it cross-origin.
 - OAuth2 user-info `401`/`403` are credential rejections (`401`); other non-success statuses (5xx, 429, ...) are non-credential errors. Non-credential authentication failures on `POST /mcp` answer a generic JSON-RPC `-32603` "Authentication service unavailable" (detail is logged, never sent), and the introspection URL no longer appears in `401` messages.
 - `tools/list`, `resources/list` and `prompts/list` are filtered by the caller's scopes; pagination applies after filtering.
@@ -43,7 +44,7 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 - `#[mcp]` / `register_mcp_tool!` tools have no title or annotations yet.
 - For OAuth connectors set `allow_init_unauthenticated(false)` so `initialize` returns the `401` that starts discovery (the default is unchanged).
-- A template-keyed resource scope requirement also applies to any URI starting with the template's literal prefix (the text before the first `{`; scheme compared case-insensitively), so the scope check fails closed on non-expansions such as `crm://contacts/1/` or `CRM://contacts/1`; an empty prefix applies to every URI. Providers should still serve only exact expansions of their templates.
+- A template-keyed resource scope requirement also applies to any URI starting with the template's literal prefix (the text before the first `{`; a plain string prefix, not segment-bounded, so `crm://c{id}` also guards `crm://companies/1` and nested templates such as `crm://contacts/{id}/notes` also require the parent template's scope; only the scheme is compared case-insensitively, a schemeless prefix is case-sensitive), so the scope check fails closed on non-expansions such as `crm://contacts/1/` or `CRM://contacts/1`; an empty prefix applies to every URI. Providers should still serve only exact expansions of their templates.
 
 ## [0.7.0] - 2026-12-04
 

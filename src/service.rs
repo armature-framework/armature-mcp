@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Parse a request body into a [`JsonRpcRequest`], or the JSON-RPC error
 /// response to send instead (batch / malformed).
-fn parse_body(body: &[u8]) -> std::result::Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+pub(crate) fn parse_body(body: &[u8]) -> std::result::Result<JsonRpcRequest, Box<JsonRpcResponse>> {
     // A top-level JSON array is a JSON-RPC batch. Batching is not
     // supported (documented at the crate root). The payload is
     // well-formed JSON, so `-32600 Invalid Request` is the honest code
@@ -439,7 +439,9 @@ impl McpService {
     /// Like [`Self::handle_request`], but returns `Err(McpError::Unauthorized)`
     /// when authentication fails (or `Err(McpError::InsufficientScope)` /
     /// `Err(McpError::Forbidden)` when a valid credential lacks a scope the
-    /// authentication step requires), before
+    /// authentication step requires; a notification whose authentication
+    /// fails for a non-credential reason also returns an `Err`, since
+    /// nothing was dispatched), before
     /// anything is dispatched (notifications included). All other errors stay
     /// JSON-RPC error responses. Per-tool/resource/prompt scope checks are
     /// *not* part of this: they remain JSON-RPC `-32003` errors.
@@ -464,7 +466,12 @@ impl McpService {
             Err(e) => {
                 tracing::error!(error = %e, "MCP authentication failed internally");
                 if id.is_none() {
-                    return Ok(None);
+                    // A notification gets no JSON-RPC reply, but nothing was
+                    // dispatched, so the transport must not report it
+                    // accepted: surface the failure (HTTP 503).
+                    return Err(McpError::Internal(
+                        "Authentication service unavailable".to_string(),
+                    ));
                 }
                 return Ok(Some(JsonRpcResponse::error(
                     id,
@@ -531,7 +538,17 @@ impl McpService {
         body: &[u8],
         headers: &HashMap<String, String>,
     ) -> Result<Option<String>> {
-        let response = match parse_body(body) {
+        self.handle_parsed_checked(parse_body(body), headers).await
+    }
+
+    /// [`Self::handle_bytes_checked`] for a body the transport already ran
+    /// through `parse_body` (so it is not parsed twice).
+    pub(crate) async fn handle_parsed_checked(
+        &self,
+        parsed: std::result::Result<JsonRpcRequest, Box<JsonRpcResponse>>,
+        headers: &HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let response = match parsed {
             Ok(req) => match self.handle_request_checked(req, headers).await? {
                 Some(response) => response,
                 None => return Ok(None),

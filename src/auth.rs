@@ -800,7 +800,9 @@ fn insufficient_scope(required: &[String]) -> McpError {
 
 /// Whether `uri` starts with the literal prefix of `template` (the text before
 /// its first `{`). The scheme (through `://`, or `:` without `//`) compares
-/// case-insensitively and the remainder case-sensitively; an empty prefix
+/// case-insensitively and the remainder case-sensitively (with no scheme the
+/// whole prefix is case-sensitive); the match is a plain string prefix, not
+/// segment-bounded; an empty prefix
 /// matches every URI.
 fn template_prefix_applies(template: &str, uri: &str) -> bool {
     let prefix = template.split('{').next().unwrap_or("");
@@ -810,7 +812,8 @@ fn template_prefix_applies(template: &str, uri: &str) -> bool {
     let scheme_len = match prefix.find(':') {
         Some(colon) if prefix[colon + 1..].starts_with("//") => colon + 3,
         Some(colon) => colon + 1,
-        None => prefix.len(),
+        // No scheme: the whole prefix compares case-sensitively.
+        None => 0,
     };
     let (scheme, rest) = prefix.split_at(scheme_len);
     match uri.get(..scheme_len) {
@@ -2029,6 +2032,31 @@ mod tests {
         for uri in ["crm://accounts/1", "crm://CONTACTS/1", "other://contacts/1"] {
             assert!(config.permits_resource(&plain, uri), "{uri} unaffected");
         }
+    }
+
+    #[test]
+    fn template_scope_prefix_is_plain_string_and_schemeless_is_case_sensitive() {
+        let none = McpAuthContext {
+            subject: None,
+            scopes: vec![],
+            claims: serde_json::Value::Null,
+            auth_method: "test".to_string(),
+        };
+        let config = McpAuthConfig::insecure_none()
+            .require_resource_scopes("crm://c{id}", ["crm:read"])
+            .require_resource_scopes("data{id}", ["data:read"])
+            .require_resource_scopes("crm://contacts/{id}/notes", ["notes:read"]);
+        // Not segment-bounded: `crm://c{id}` also guards `crm://companies/1`.
+        assert!(!config.permits_resource(&none, "crm://companies/1"));
+        // Nested template also requires the parent template's scope.
+        let notes_only = McpAuthContext {
+            scopes: vec!["notes:read".to_string()],
+            ..none.clone()
+        };
+        assert!(!config.permits_resource(&notes_only, "crm://contacts/1/notes"));
+        // Schemeless prefix is case-sensitive.
+        assert!(!config.permits_resource(&none, "data1"));
+        assert!(config.permits_resource(&none, "DATA1"));
     }
 
     #[test]

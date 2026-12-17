@@ -87,29 +87,10 @@ impl McpController {
     /// Handle POST /mcp - JSON-RPC endpoint
     ///
     /// Order: Origin/Host, then the `MCP-Protocol-Version` header (present
-    /// but unsupported → `400`; absent is allowed), then authentication.
+    /// but unsupported → `400`; absent is allowed; `initialize` is exempt
+    /// because it negotiates the version), then authentication.
     pub async fn handle_request(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
         self.check_origin_and_host(&req)?;
-        if let Some(version) = req.headers.get("mcp-protocol-version")
-            && !crate::service::SUPPORTED_PROTOCOL_VERSIONS.contains(&version.trim())
-        {
-            let body = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {
-                    "code": -32600,
-                    "message": format!(
-                        "Unsupported MCP-Protocol-Version '{}'; supported versions: {}",
-                        version,
-                        crate::service::SUPPORTED_PROTOCOL_VERSIONS.join(", ")
-                    ),
-                },
-            });
-            return Ok(HttpResponse::new(400)
-                .with_header("Content-Type".to_string(), "application/json".to_string())
-                .with_body(body.to_string().into_bytes()));
-        }
-
         // The MCP auth chain is HashMap-typed throughout; convert the request's
         // HeaderMap to a HashMap at this boundary.
         let headers: std::collections::HashMap<String, String> = req.headers.clone().into();
@@ -124,11 +105,38 @@ impl McpController {
         // the body was on the wire. `body_ref()` returns the `Bytes` view when
         // set and falls back to the Vec otherwise, so it is correct for both
         // wire requests and hand-built `HttpRequest`s (the tests below).
-        match self
-            .service
-            .handle_bytes_checked(req.body_ref(), &headers)
-            .await
+        let parsed = crate::service::parse_body(req.body_ref());
+
+        // `initialize` negotiates the version, so the header is not checked
+        // for it; an unparseable body (no method) is checked like any other.
+        let is_initialize = matches!(&parsed, Ok(r) if r.method == "initialize");
+        if !is_initialize
+            && let Some(version) = req.headers.get("mcp-protocol-version")
+            && !crate::service::SUPPORTED_PROTOCOL_VERSIONS.contains(&version.trim())
         {
+            let shown: String = version.chars().take(64).collect();
+            let ellipsis = if version.chars().nth(64).is_some() {
+                "..."
+            } else {
+                ""
+            };
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": format!(
+                        "Unsupported MCP-Protocol-Version '{shown}{ellipsis}'; supported versions: {}",
+                        crate::service::SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                    ),
+                },
+            });
+            return Ok(HttpResponse::new(400)
+                .with_header("Content-Type".to_string(), "application/json".to_string())
+                .with_body(body.to_string().into_bytes()));
+        }
+
+        match self.service.handle_parsed_checked(parsed, &headers).await {
             Ok(Some(response_json)) => Ok(HttpResponse::ok()
                 .with_header("Content-Type".to_string(), "application/json".to_string())
                 .with_body(response_json.into_bytes())),
@@ -146,7 +154,9 @@ impl McpController {
                     "id": null,
                     "error": {"code": -32603, "message": "Authentication service unavailable"},
                 });
-                HttpResponse::ok()
+                // Reached by a notification whose authentication failed for a
+                // non-credential reason: nothing was dispatched, so not 2xx.
+                HttpResponse::new(503)
                     .with_header("Content-Type".to_string(), "application/json".to_string())
                     .with_body(body.to_string().into_bytes())
             })),
@@ -901,6 +911,7 @@ mod tests {
     use crate::metadata::ProtectedResourceMetadata;
 
     const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    const LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
     const META_URL: &str = "http://localhost/.well-known/oauth-protected-resource/mcp";
 
     fn token_config() -> McpConfig {
@@ -1094,7 +1105,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_protocol_version_header_is_400() {
         let controller = McpController::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
-        let mut bad = post_request(INIT);
+        let mut bad = post_request(LIST);
         bad.headers
             .insert("MCP-Protocol-Version", "1999-01-01".to_string());
         let resp = controller.handle_request(bad).await.unwrap();
@@ -1117,15 +1128,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_is_exempt_from_the_version_header_check() {
+        let controller = McpController::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
+        let mut init = post_request(INIT);
+        init.headers
+            .insert("MCP-Protocol-Version", "2099-01-01".to_string());
+        let resp = controller.handle_request(init).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(body_json(&resp)["result"].is_object());
+
+        let mut list = post_request(LIST);
+        list.headers
+            .insert("MCP-Protocol-Version", "2099-01-01".to_string());
+        assert_eq!(controller.handle_request(list).await.unwrap().status, 400);
+    }
+
+    #[tokio::test]
+    async fn echoed_protocol_version_is_truncated_on_a_char_boundary() {
+        let controller = McpController::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
+        let mut req = post_request(LIST);
+        req.headers.insert("MCP-Protocol-Version", "é".repeat(500));
+        let resp = controller.handle_request(req).await.unwrap();
+        assert_eq!(resp.status, 400);
+        let body = body_json(&resp);
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.len() < 300, "{}", message.len());
+        assert!(message.contains(&"é".repeat(64)));
+        assert!(!message.contains(&"é".repeat(65)));
+    }
+
+    #[tokio::test]
+    async fn notification_during_auth_outage_is_503_and_request_is_200() {
+        let controller = McpController::with_config(McpConfig::new(
+            McpAuthConfig::custom(Arc::new(BrokenAuth)).allow_init_unauthenticated(false),
+        ));
+        let resp = controller
+            .handle_request(post_request(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 503);
+        let body = body_json(&resp);
+        assert_eq!(body["error"]["code"], -32603);
+        assert_eq!(
+            body["error"]["message"],
+            "Authentication service unavailable"
+        );
+        assert!(body["id"].is_null());
+        assert!(!String::from_utf8_lossy(&resp.body).contains("db down"));
+
+        let resp = controller.handle_request(post_request(INIT)).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(body_json(&resp)["error"]["code"], -32603);
+    }
+
+    #[tokio::test]
     async fn protocol_version_is_checked_after_origin_and_before_auth() {
         let controller = McpController::with_config(token_config());
-        let mut req = post_request(INIT);
+        let mut req = post_request(LIST);
         req.headers
             .insert("MCP-Protocol-Version", "1999-01-01".to_string());
         // No token, yet 400 (not 401): the version check precedes auth.
         assert_eq!(controller.handle_request(req).await.unwrap().status, 400);
 
-        let mut req = post_request(INIT);
+        let mut req = post_request(LIST);
         req.headers
             .insert("MCP-Protocol-Version", "1999-01-01".to_string());
         req.headers
