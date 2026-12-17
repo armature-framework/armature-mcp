@@ -9,6 +9,38 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- Provider traits gain a caller argument: `McpToolProvider::call_tool`, `McpResourceProvider::read_resource` and `McpPromptProvider::get_prompt` now take `auth: &McpAuthContext` (after `&self`).
+- Credential failures are now `McpError::Unauthorized` (JSON-RPC `-32001`) and answer HTTP `401` with `WWW-Authenticate` (previously `InvalidRequest`).
+- Token-level scope failures are `McpError::InsufficientScope(Vec<String>)` (`-32003`) and answer HTTP `403` with `error="insufficient_scope"`.
+- `ToolDefinition` gained `title` and `annotations` fields; struct literals must add them. Prefer `ToolDefinition::new`.
+- GET handlers answer an authentication failure as a `401` response rather than `Err(Unauthorized)`.
+- `MCP_PROTOCOL_VERSION` is now `2025-06-18`.
+
+### Added
+
+- RFC 9728 protected-resource metadata: `ProtectedResourceMetadata`, `McpConfig::with_resource_metadata` / `resource_metadata` / `resource_metadata_url`, the `/.well-known/oauth-protected-resource[...]` routes and `McpController::handle_protected_resource_metadata`. Challenges carry `resource_metadata`.
+- `McpService::handle_bytes_checked` and `handle_request_checked`, which surface authentication failures as errors for transports to map.
+- `McpAuthContext::current()` exposes the caller to `#[mcp]` tools (task-local; not inherited by `tokio::spawn`).
+- `McpAuthMethod::credential_headers()`.
+- `permits_tool` / `permits_resource` / `permits_prompt` on the auth config and `McpService::list_tools_for` / `list_resources_for` / `list_prompts_for`.
+- `ToolAnnotations` and `ToolDefinition::new` / `with_title` / `with_annotations`.
+- `ResourceTemplateDefinition`, `McpResourceProvider::resource_templates` and `resources/templates/list`. Template-keyed resource scope requirements also guard concrete reads (RFC 6570 level-1 matching).
+- `SUPPORTED_PROTOCOL_VERSIONS` and `initialize` version negotiation.
+- `GET /mcp` with `Accept: text/event-stream` answers `405` with `Allow: POST`.
+
+### Changed
+
+- `tools/list`, `resources/list` and `prompts/list` are filtered by the caller's scopes; pagination applies after filtering.
+- `GET /mcp` runs the Origin/Host check once.
+
+### Notes
+
+- `#[mcp]` / `register_mcp_tool!` tools have no title or annotations yet.
+- For OAuth connectors set `allow_init_unauthenticated(false)` so `initialize` returns the `401` that starts discovery (the default is unchanged).
+- Resource providers must serve only exact expansions of their templates; a URI that is not an exact expansion (e.g. a query containing `/` or dot-segments) is not covered by template-keyed scopes.
+
 ## [0.7.0] - 2026-12-04
 
 ### Changed
