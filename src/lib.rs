@@ -124,6 +124,21 @@
 //! }
 //! ```
 //!
+//! Providers hold runtime application state. Register them on an
+//! [`McpService`] and mount that service over HTTP with
+//! [`McpController::from_service`]:
+//!
+//! ```ignore
+//! use std::sync::Arc;
+//! use armature_mcp::{McpConfig, McpController, McpService};
+//!
+//! let service = McpService::with_config(config)
+//!     .with_tool_provider(Arc::new(MyTools))
+//!     .with_resource_provider(Arc::new(MyResources))
+//!     .with_prompt_provider(Arc::new(MyPrompts));
+//! let controller = McpController::from_service(service);
+//! ```
+//!
 //! `#[mcp]` handlers cannot take the caller as a parameter; read it with
 //! [`McpAuthContext::current()`] (task-local: it is **not** inherited by
 //! `tokio::spawn`, so capture it first):

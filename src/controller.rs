@@ -46,11 +46,65 @@ pub struct McpController {
     service: Arc<McpService>,
 }
 
+impl From<McpService> for McpController {
+    fn from(service: McpService) -> Self {
+        Self::from_service(service)
+    }
+}
+
 impl McpController {
     /// Create a new MCP controller
     pub fn with_config(config: McpConfig) -> Self {
+        Self::from_service(McpService::with_config(config))
+    }
+
+    /// Create an MCP controller that serves an already-configured [`McpService`].
+    ///
+    /// Use this to mount runtime providers (which can hold application
+    /// state) over HTTP: build the service, register providers with
+    /// [`McpService::with_tool_provider`], [`McpService::with_resource_provider`]
+    /// and [`McpService::with_prompt_provider`], then hand it to the controller.
+    /// The service's [`McpConfig`] governs authentication and origin/host checks.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use armature_mcp::{
+    ///     ApiTokenAuth, McpAuthConfig, McpAuthContext, McpConfig, McpController, McpService,
+    ///     McpToolProvider, Result, ToolCallResult, ToolDefinition,
+    /// };
+    ///
+    /// struct Hello;
+    ///
+    /// #[async_trait::async_trait]
+    /// impl McpToolProvider for Hello {
+    ///     fn tools(&self) -> Vec<ToolDefinition> {
+    ///         vec![ToolDefinition::new(
+    ///             "hello",
+    ///             Some("Greet the caller"),
+    ///             serde_json::json!({"type": "object"}),
+    ///         )]
+    ///     }
+    ///
+    ///     async fn call_tool(
+    ///         &self,
+    ///         auth: &McpAuthContext,
+    ///         _name: &str,
+    ///         _arguments: serde_json::Value,
+    ///     ) -> Result<ToolCallResult> {
+    ///         Ok(ToolCallResult::text(format!("hello {:?}", auth.subject)))
+    ///     }
+    /// }
+    ///
+    /// let config = McpConfig::new(McpAuthConfig::api_token(
+    ///     ApiTokenAuth::new().add_token_with_scopes("secret-token", ["mcp:read"]),
+    /// ));
+    /// let service = McpService::with_config(config).with_tool_provider(Arc::new(Hello));
+    /// let controller = McpController::from_service(service);
+    /// # let _ = controller;
+    /// ```
+    pub fn from_service(service: McpService) -> Self {
         Self {
-            service: Arc::new(McpService::with_config(config)),
+            service: Arc::new(service),
         }
     }
 
@@ -1374,6 +1428,95 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(body_json(&resp)["error"]["code"], -32003);
+    }
+
+    /// Provider tool that echoes the caller context it receives.
+    struct WhoAmIProvider;
+
+    #[async_trait]
+    impl McpToolProvider for WhoAmIProvider {
+        fn tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition::new(
+                "whoami",
+                Some("Report the caller"),
+                serde_json::json!({"type": "object"}),
+            )]
+        }
+
+        async fn call_tool(
+            &self,
+            auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> McpResult<ToolCallResult> {
+            if name == "whoami" {
+                Ok(ToolCallResult::text(format!(
+                    "{}|{}",
+                    auth.auth_method,
+                    auth.scopes.join(",")
+                )))
+            } else {
+                Err(McpError::ToolNotFound(name.to_string()))
+            }
+        }
+    }
+
+    fn authed_post(controller_body: &str) -> HttpRequest {
+        let mut req = post_request(controller_body);
+        req.headers
+            .insert("Authorization", "Bearer secret-token".to_string());
+        req
+    }
+
+    #[tokio::test]
+    async fn from_service_serves_provider_tools_with_caller_context() {
+        let config = McpConfig::new(McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("secret-token", ["mcp:read"]),
+        ));
+        let service = McpService::with_config(config).with_tool_provider(Arc::new(WhoAmIProvider));
+        let controller = McpController::from_service(service);
+
+        let resp = controller
+            .handle_request(authed_post(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let names: Vec<String> = body_json(&resp)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"whoami".to_string()), "{names:?}");
+
+        let resp = controller
+            .handle_request(authed_post(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{}}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let body = body_json(&resp);
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("mcp:read"), "caller scopes missing: {text}");
+        assert!(!text.starts_with('|'), "auth method missing: {text}");
+    }
+
+    #[tokio::test]
+    async fn from_service_impl_from_matches_from_service() {
+        let service = McpService::with_config(McpConfig::new(McpAuthConfig::insecure_none()))
+            .with_tool_provider(Arc::new(DynToolProvider));
+        let controller: McpController = service.into();
+        let resp = controller
+            .handle_request(post_request(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dyn_tool","arguments":{}}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(body_json(&resp)["result"].is_object());
     }
 
     #[tokio::test]
