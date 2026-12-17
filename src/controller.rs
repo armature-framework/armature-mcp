@@ -4,6 +4,7 @@
 //! with configurable authentication.
 
 use crate::auth::McpAuthConfig;
+use crate::error::McpError;
 use crate::service::{McpConfig, McpService};
 use armature_core::{Error, HttpRequest, HttpResponse};
 use std::sync::Arc;
@@ -79,35 +80,110 @@ impl McpController {
         // the body was on the wire. `body_ref()` returns the `Bytes` view when
         // set and falls back to the Vec otherwise, so it is correct for both
         // wire requests and hand-built `HttpRequest`s (the tests below).
-        match self.service.handle_bytes(req.body_ref(), &headers).await {
-            Some(response_json) => Ok(HttpResponse::ok()
+        match self
+            .service
+            .handle_bytes_checked(req.body_ref(), &headers)
+            .await
+        {
+            Ok(Some(response_json)) => Ok(HttpResponse::ok()
                 .with_header("Content-Type".to_string(), "application/json".to_string())
                 .with_body(response_json.into_bytes())),
             // JSON-RPC 2.0 §4.1: a notification gets no reply at all, so
             // there is no body to send back.
-            None => Ok(HttpResponse::no_content()),
+            Ok(None) => Ok(HttpResponse::no_content()),
+            Err(e) => Ok(self.unauthorized_response(&e, &headers)),
         }
+    }
+
+    /// Build the `401` for an authentication failure: a `WWW-Authenticate:
+    /// Bearer` challenge (RFC 6750 / RFC 9728) plus a JSON-RPC error body with
+    /// `id: null`. With no credentials presented the challenge is bare (plus
+    /// `resource_metadata` when configured); with rejected credentials it adds
+    /// `error="invalid_token"`. The body carries the error's message, which
+    /// never contains the presented token.
+    fn unauthorized_response(
+        &self,
+        error: &McpError,
+        headers: &std::collections::HashMap<String, String>,
+    ) -> HttpResponse {
+        let presented = headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"));
+
+        let mut params = Vec::new();
+        if presented {
+            params.push(r#"error="invalid_token""#.to_string());
+        }
+        if let Some(url) = self.service.config().resource_metadata_url() {
+            let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+            params.push(format!(r#"resource_metadata="{escaped}""#));
+        }
+        let challenge = if params.is_empty() {
+            "Bearer".to_string()
+        } else {
+            format!("Bearer {}", params.join(", "))
+        };
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {"code": error.to_error_code(), "message": error.to_string()},
+        });
+
+        HttpResponse::new(401)
+            .with_header("WWW-Authenticate".to_string(), challenge)
+            .with_header("Content-Type".to_string(), "application/json".to_string())
+            .with_body(body.to_string().into_bytes())
     }
 
     /// Authenticate a GET request against the configured [`McpAuthConfig`],
     /// using `jsonrpc_method` to decide whether the `allow_list_unauthenticated`
     /// / `allow_init_unauthenticated` escape hatches apply (mirroring the
-    /// semantics `dispatch_method` applies to the equivalent JSON-RPC call).
-    /// Maps an authentication failure to `Error::Unauthorized` (HTTP 401),
-    /// matching how the rest of the framework reports auth failures.
-    async fn authenticate_get(&self, req: &HttpRequest, jsonrpc_method: &str) -> Result<(), Error> {
+    /// semantics the JSON-RPC path applies to the equivalent call).
+    ///
+    /// `Ok(Some(resp))` is the `401` (with `WWW-Authenticate`) to return as-is;
+    /// `Ok(None)` means the caller may proceed. Origin/Host failures and
+    /// non-credential authenticator errors are `Err`.
+    async fn authenticate_get(
+        &self,
+        req: &HttpRequest,
+        jsonrpc_method: &str,
+    ) -> Result<Option<HttpResponse>, Error> {
         self.check_origin_and_host(req)?;
         let headers: std::collections::HashMap<String, String> = req.headers.clone().into();
-        self.service
-            .authenticate(&headers, jsonrpc_method)
-            .await
-            .map_err(|e| Error::Unauthorized(e.to_string()))?;
-        Ok(())
+        match self.service.authenticate(&headers, jsonrpc_method).await {
+            Ok(_) => Ok(None),
+            Err(e @ McpError::Unauthorized(_)) => {
+                Ok(Some(self.unauthorized_response(&e, &headers)))
+            }
+            Err(e) => Err(Error::Internal(e.to_string())),
+        }
+    }
+
+    /// Handle GET /.well-known/oauth-protected-resource[/mcp] — RFC 9728
+    /// protected-resource metadata. Unauthenticated by design (clients read it
+    /// to learn how to authenticate) but still subject to the Origin/Host
+    /// check. `404` when no metadata is configured.
+    pub async fn handle_protected_resource_metadata(
+        &self,
+        req: HttpRequest,
+    ) -> Result<HttpResponse, Error> {
+        self.check_origin_and_host(&req)?;
+        let Some(meta) = self.service.config().resource_metadata() else {
+            return Ok(HttpResponse::not_found());
+        };
+        let body = serde_json::to_vec(meta).map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(HttpResponse::ok()
+            .with_header("Content-Type".to_string(), "application/json".to_string())
+            .with_header("Cache-Control".to_string(), "max-age=3600".to_string())
+            .with_body(body))
     }
 
     /// Handle GET /mcp - Returns server info and capabilities
     pub async fn handle_info(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
-        self.authenticate_get(&req, "mcp/info").await?;
+        if let Some(denied) = self.authenticate_get(&req, "mcp/info").await? {
+            return Ok(denied);
+        }
 
         let config = self.service.config();
         let tools = self.service.list_tools();
@@ -141,7 +217,9 @@ impl McpController {
 
     /// Handle GET /mcp/tools - List all available tools
     pub async fn handle_list_tools(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
-        self.authenticate_get(&req, "tools/list").await?;
+        if let Some(denied) = self.authenticate_get(&req, "tools/list").await? {
+            return Ok(denied);
+        }
 
         let tools = self.service.list_tools();
 
@@ -160,7 +238,9 @@ impl McpController {
 
     /// Handle GET /mcp/resources - List all available resources
     pub async fn handle_list_resources(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
-        self.authenticate_get(&req, "resources/list").await?;
+        if let Some(denied) = self.authenticate_get(&req, "resources/list").await? {
+            return Ok(denied);
+        }
 
         let resources = self.service.list_resources();
 
@@ -221,6 +301,18 @@ impl McpRouterExt for armature_core::routing::Router {
             let ctrl = ctrl.clone();
             async move { ctrl.handle_request(req).await }
         });
+
+        // GET /.well-known/oauth-protected-resource[/mcp] - RFC 9728 metadata
+        for path in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        ] {
+            let ctrl = controller.clone();
+            self.get(path, move |req: HttpRequest| {
+                let ctrl = ctrl.clone();
+                async move { ctrl.handle_protected_resource_metadata(req).await }
+            });
+        }
 
         // GET /mcp - Server info
         let ctrl = controller.clone();
@@ -446,33 +538,39 @@ mod tests {
         let controller = controller_wrapping(service);
 
         // No Authorization header at all.
-        let err = controller
+        let resp = controller
             .handle_list_tools(get_request("/mcp/tools"))
             .await
-            .expect_err("GET /mcp/tools must reject unauthenticated requests");
-        assert_eq!(err.status_code(), 401);
+            .expect("a 401 is a response, not a framework error");
+        assert_eq!(
+            resp.status, 401,
+            "GET /mcp/tools must reject unauthenticated requests"
+        );
 
         // Invalid token.
         let bad_req = get_request_with_auth("/mcp/tools", "Bearer wrong-token");
-        let err = controller
-            .handle_list_tools(bad_req)
-            .await
-            .expect_err("GET /mcp/tools must reject invalid tokens");
-        assert_eq!(err.status_code(), 401);
+        let resp = controller.handle_list_tools(bad_req).await.unwrap();
+        assert_eq!(
+            resp.status, 401,
+            "GET /mcp/tools must reject invalid tokens"
+        );
 
         // Same for GET /mcp/resources.
-        let err = controller
+        let resp = controller
             .handle_list_resources(get_request("/mcp/resources"))
             .await
-            .expect_err("GET /mcp/resources must reject unauthenticated requests");
-        assert_eq!(err.status_code(), 401);
+            .unwrap();
+        assert_eq!(
+            resp.status, 401,
+            "GET /mcp/resources must reject unauthenticated requests"
+        );
 
         // Same for GET /mcp (info).
-        let err = controller
-            .handle_info(get_request("/mcp"))
-            .await
-            .expect_err("GET /mcp must reject unauthenticated requests");
-        assert_eq!(err.status_code(), 401);
+        let resp = controller.handle_info(get_request("/mcp")).await.unwrap();
+        assert_eq!(
+            resp.status, 401,
+            "GET /mcp must reject unauthenticated requests"
+        );
     }
 
     #[tokio::test]
@@ -559,5 +657,171 @@ mod tests {
             controller.handle_request(allowed).await.unwrap().status,
             200
         );
+    }
+
+    // ---- 401 / WWW-Authenticate / RFC 9728 metadata ----
+
+    use crate::auth::ApiTokenAuth;
+    use crate::metadata::ProtectedResourceMetadata;
+
+    const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    const META_URL: &str = "http://localhost/.well-known/oauth-protected-resource/mcp";
+
+    fn token_config() -> McpConfig {
+        // `initialize` is unauthenticated by default; require credentials so
+        // every request here exercises the 401 path.
+        McpConfig::new(
+            McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(vec!["secret-token"]))
+                .allow_init_unauthenticated(false),
+        )
+    }
+
+    fn meta_config() -> McpConfig {
+        token_config().with_resource_metadata(
+            ProtectedResourceMetadata::new("http://localhost/mcp", "http://localhost")
+                .with_scopes(["mcp:read", "mcp:write"]),
+        )
+    }
+
+    fn www_authenticate(resp: &HttpResponse) -> String {
+        resp.headers
+            .get("WWW-Authenticate")
+            .cloned()
+            .expect("WWW-Authenticate header")
+    }
+
+    #[tokio::test]
+    async fn post_without_token_is_401_with_www_authenticate() {
+        let controller = McpController::with_config(meta_config());
+        let resp = controller.handle_request(post_request(INIT)).await.unwrap();
+        assert_eq!(resp.status, 401);
+        assert_eq!(
+            www_authenticate(&resp),
+            format!(r#"Bearer resource_metadata="{META_URL}""#)
+        );
+        let json = body_json(&resp);
+        assert_eq!(json["error"]["code"], -32001);
+        assert!(json["id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn post_without_token_and_no_metadata_is_401_plain_bearer() {
+        let controller = McpController::with_config(token_config());
+        let resp = controller.handle_request(post_request(INIT)).await.unwrap();
+        assert_eq!(resp.status, 401);
+        assert_eq!(www_authenticate(&resp), "Bearer");
+    }
+
+    #[tokio::test]
+    async fn post_with_bad_token_is_401_invalid_token() {
+        let controller = McpController::with_config(meta_config());
+        let mut req = post_request(INIT);
+        req.headers
+            .insert("Authorization", "Bearer wrong-token".to_string());
+        let resp = controller.handle_request(req).await.unwrap();
+        assert_eq!(resp.status, 401);
+        assert_eq!(
+            www_authenticate(&resp),
+            format!(r#"Bearer error="invalid_token", resource_metadata="{META_URL}""#)
+        );
+        let body = String::from_utf8_lossy(&resp.body).to_string();
+        assert!(!body.contains("wrong-token"), "token must not be echoed");
+    }
+
+    #[tokio::test]
+    async fn notification_without_token_is_401_not_204() {
+        let controller = McpController::with_config(token_config());
+        let resp = controller
+            .handle_request(post_request(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 401);
+    }
+
+    #[tokio::test]
+    async fn get_without_token_is_401_with_www_authenticate() {
+        let controller = McpController::with_config(meta_config());
+        let resp = controller
+            .handle_list_tools(get_request("/mcp/tools"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 401);
+        assert_eq!(
+            www_authenticate(&resp),
+            format!(r#"Bearer resource_metadata="{META_URL}""#)
+        );
+    }
+
+    struct BrokenAuth;
+
+    #[async_trait]
+    impl crate::auth::McpAuthenticator for BrokenAuth {
+        async fn authenticate(
+            &self,
+            _headers: &std::collections::HashMap<String, String>,
+        ) -> McpResult<crate::auth::McpAuthContext> {
+            Err(McpError::Internal("db down".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticator_internal_error_is_jsonrpc_not_401() {
+        let controller = McpController::with_config(McpConfig::new(
+            McpAuthConfig::custom(Arc::new(BrokenAuth)).allow_init_unauthenticated(false),
+        ));
+        let resp = controller.handle_request(post_request(INIT)).await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(body_json(&resp)["error"]["code"], -32603);
+    }
+
+    #[tokio::test]
+    async fn metadata_endpoint_serves_rfc9728_json() {
+        let controller = McpController::with_config(meta_config());
+        let resp = controller
+            .handle_protected_resource_metadata(get_request(
+                "/.well-known/oauth-protected-resource/mcp",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.headers.get("Cache-Control").map(String::as_str),
+            Some("max-age=3600")
+        );
+        assert_eq!(
+            body_json(&resp),
+            serde_json::json!({
+                "resource": "http://localhost/mcp",
+                "authorization_servers": ["http://localhost"],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": ["mcp:read", "mcp:write"],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_endpoint_404_when_unconfigured() {
+        let controller = McpController::with_config(token_config());
+        let resp = controller
+            .handle_protected_resource_metadata(get_request(
+                "/.well-known/oauth-protected-resource",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 404);
+    }
+
+    #[tokio::test]
+    async fn metadata_endpoint_still_checks_host() {
+        let controller = McpController::with_config(meta_config());
+        let mut req = get_request("/.well-known/oauth-protected-resource");
+        req.headers.insert("Host", "attacker.example".to_string());
+        let err = controller
+            .handle_protected_resource_metadata(req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), 403);
     }
 }

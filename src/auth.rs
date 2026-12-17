@@ -760,14 +760,23 @@ fn authenticate_with_method<'a>(
             McpAuthMethod::OAuth2(auth) => authenticate_oauth2(auth, headers).await,
 
             McpAuthMethod::AnyOf(methods) => {
-                let mut last_error = None;
+                // Unauthorized only if every method said "not authenticated";
+                // any other error (misconfiguration, upstream outage) wins so
+                // it is not disguised as a credential problem.
+                let mut unauthorized = None;
+                let mut other = None;
                 for m in methods {
                     match authenticate_with_method(m, headers).await {
                         Ok(ctx) => return Ok(ctx),
-                        Err(e) => last_error = Some(e),
+                        Err(e @ McpError::Unauthorized(_)) => {
+                            unauthorized.get_or_insert(e);
+                        }
+                        Err(e) => {
+                            other.get_or_insert(e);
+                        }
                     }
                 }
-                Err(last_error.unwrap_or_else(|| {
+                Err(other.or(unauthorized).unwrap_or_else(|| {
                     McpError::InvalidRequest("No authentication methods configured".into())
                 }))
             }
@@ -786,7 +795,7 @@ async fn authenticate_api_token(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(&auth.header_name))
         .map(|(_, v)| v)
-        .ok_or_else(|| McpError::InvalidRequest(format!("Missing {} header", auth.header_name)))?;
+        .ok_or_else(|| McpError::Unauthorized(format!("Missing {} header", auth.header_name)))?;
 
     // Extract token
     let token = if auth.token_prefix.is_empty() {
@@ -795,7 +804,7 @@ async fn authenticate_api_token(
         header_value
             .strip_prefix(&auth.token_prefix)
             .ok_or_else(|| {
-                McpError::InvalidRequest(format!(
+                McpError::Unauthorized(format!(
                     "Invalid token format, expected prefix: {}",
                     auth.token_prefix
                 ))
@@ -823,7 +832,7 @@ async fn authenticate_api_token(
     }
 
     let Some(matched) = matched else {
-        return Err(McpError::InvalidRequest("Invalid API token".into()));
+        return Err(McpError::Unauthorized("Invalid API token".into()));
     };
 
     // Grant exactly the configured scopes — never an implicit wildcard.
@@ -834,7 +843,7 @@ async fn authenticate_api_token(
         .clone();
 
     if !auth.required_scopes.iter().all(|s| scopes.contains(s)) {
-        return Err(McpError::InvalidRequest("Insufficient scopes".into()));
+        return Err(McpError::Unauthorized("Insufficient scopes".into()));
     }
 
     Ok(McpAuthContext {
@@ -914,17 +923,17 @@ async fn authenticate_jwt(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
         .map(|(_, v)| v)
-        .ok_or_else(|| McpError::InvalidRequest("Missing Authorization header".into()))?;
+        .ok_or_else(|| McpError::Unauthorized("Missing Authorization header".into()))?;
 
     // Extract token
     let token = header_value
         .strip_prefix("Bearer ")
-        .ok_or_else(|| McpError::InvalidRequest("Invalid Bearer token format".into()))?;
+        .ok_or_else(|| McpError::Unauthorized("Invalid Bearer token format".into()))?;
 
     // Reject anything that isn't even shaped like a JWT before doing any
     // cryptographic work.
     if token.split('.').count() != 3 {
-        return Err(McpError::InvalidRequest("Invalid JWT format".into()));
+        return Err(McpError::Unauthorized("Invalid JWT format".into()));
     }
 
     // Build a verify-only armature-jwt manager from this JwtAuth's configured
@@ -943,7 +952,7 @@ async fn authenticate_jwt(
     // issuer must not authenticate a request.
     let claims: serde_json::Value = manager
         .verify_access(token)
-        .map_err(|e| McpError::InvalidRequest(format!("JWT verification failed: {e}")))?;
+        .map_err(|e| McpError::Unauthorized(format!("JWT verification failed: {e}")))?;
 
     // Extract subject
     let subject = claims.get("sub").and_then(|v| v.as_str()).map(String::from);
@@ -955,7 +964,7 @@ async fn authenticate_jwt(
     if !auth.required_scopes.is_empty() {
         let has_required = auth.required_scopes.iter().all(|s| scopes.contains(s));
         if !has_required {
-            return Err(McpError::InvalidRequest("Insufficient scopes".into()));
+            return Err(McpError::Unauthorized("Insufficient scopes".into()));
         }
     }
 
@@ -963,7 +972,7 @@ async fn authenticate_jwt(
     if let Some(expected_iss) = &auth.issuer {
         let actual_iss = claims.get("iss").and_then(|v| v.as_str());
         if actual_iss != Some(expected_iss.as_str()) {
-            return Err(McpError::InvalidRequest("Invalid JWT issuer".into()));
+            return Err(McpError::Unauthorized("Invalid JWT issuer".into()));
         }
     }
 
@@ -977,7 +986,7 @@ async fn authenticate_jwt(
             _ => false,
         };
         if !aud_valid {
-            return Err(McpError::InvalidRequest("Invalid JWT audience".into()));
+            return Err(McpError::Unauthorized("Invalid JWT audience".into()));
         }
     }
 
@@ -988,7 +997,7 @@ async fn authenticate_jwt(
             .unwrap()
             .as_secs() as i64;
         if exp < now {
-            return Err(McpError::InvalidRequest("JWT has expired".into()));
+            return Err(McpError::Unauthorized("JWT has expired".into()));
         }
     }
 
@@ -1009,12 +1018,12 @@ async fn authenticate_oauth2(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
         .map(|(_, v)| v)
-        .ok_or_else(|| McpError::InvalidRequest("Missing Authorization header".into()))?;
+        .ok_or_else(|| McpError::Unauthorized("Missing Authorization header".into()))?;
 
     // Extract token
     let token = header_value
         .strip_prefix("Bearer ")
-        .ok_or_else(|| McpError::InvalidRequest("Invalid Bearer token format".into()))?;
+        .ok_or_else(|| McpError::Unauthorized("Invalid Bearer token format".into()))?;
 
     // Serve a still-valid, previously validated token from the cache without
     // an HTTP round-trip. Only successes are ever cached (fail-closed).
@@ -1057,7 +1066,7 @@ fn remaining_token_lifetime(claims: &serde_json::Value) -> Result<Option<Duratio
     };
     let remaining = exp - unix_now();
     if remaining <= 0 {
-        return Err(McpError::InvalidRequest("OAuth2 token has expired".into()));
+        return Err(McpError::Unauthorized("OAuth2 token has expired".into()));
     }
     Ok(Some(Duration::from_secs(remaining as u64)))
 }
@@ -1103,7 +1112,7 @@ fn check_required_scopes(auth: &OAuth2Auth, scopes: &[String]) -> Result<()> {
             .iter()
             .all(|s| scopes.iter().any(|granted| granted == s || granted == "*"));
         if !has_required {
-            return Err(McpError::InvalidRequest("Insufficient scopes".into()));
+            return Err(McpError::Unauthorized("Insufficient scopes".into()));
         }
     }
     Ok(())
@@ -1128,7 +1137,7 @@ async fn validate_oauth2_via_userinfo(
         .map_err(|e| McpError::InvalidRequest(format!("OAuth2 user info request failed: {}", e)))?;
 
     if !response.status().is_success() {
-        return Err(McpError::InvalidRequest(format!(
+        return Err(McpError::Unauthorized(format!(
             "OAuth2 token rejected by user info endpoint (status {})",
             response.status().as_u16()
         )));
@@ -1195,7 +1204,7 @@ async fn validate_oauth2_via_introspection(
 
     // RFC 7662: only an explicit `"active": true` means the token is valid.
     if body.get("active").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(McpError::InvalidRequest(format!(
+        return Err(McpError::Unauthorized(format!(
             "OAuth2 token is not active (introspection endpoint: {})",
             url
         )));
@@ -2132,5 +2141,61 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    struct FailsWith(fn() -> McpError);
+
+    #[async_trait]
+    impl McpAuthenticator for FailsWith {
+        async fn authenticate(&self, _h: &HashMap<String, String>) -> Result<McpAuthContext> {
+            Err((self.0)())
+        }
+    }
+
+    fn custom(f: fn() -> McpError) -> McpAuthMethod {
+        McpAuthMethod::Custom(Arc::new(FailsWith(f)))
+    }
+
+    #[tokio::test]
+    async fn missing_and_bad_tokens_are_unauthorized_and_never_echoed() {
+        let config = McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(vec!["good"]));
+        let none = HashMap::new();
+        assert!(matches!(
+            authenticate(&config, &none, "tools/call").await,
+            Err(McpError::Unauthorized(_))
+        ));
+
+        let mut bad = HashMap::new();
+        bad.insert(
+            "Authorization".to_string(),
+            "Bearer hunter2-secret".to_string(),
+        );
+        let err = authenticate(&config, &bad, "tools/call").await.unwrap_err();
+        assert!(matches!(err, McpError::Unauthorized(_)));
+        assert!(!err.to_string().contains("hunter2-secret"));
+        assert_eq!(err.to_error_code(), -32001);
+    }
+
+    #[tokio::test]
+    async fn any_of_is_unauthorized_only_when_every_method_is() {
+        let h = HashMap::new();
+        let all_unauth = McpAuthConfig::any_of(vec![
+            custom(|| McpError::Unauthorized("a".into())),
+            custom(|| McpError::Unauthorized("b".into())),
+        ]);
+        assert!(matches!(
+            authenticate(&all_unauth, &h, "tools/call").await,
+            Err(McpError::Unauthorized(_))
+        ));
+
+        let mixed = McpAuthConfig::any_of(vec![
+            custom(|| McpError::Unauthorized("a".into())),
+            custom(|| McpError::Internal("db down".into())),
+            custom(|| McpError::Unauthorized("b".into())),
+        ]);
+        assert!(matches!(
+            authenticate(&mixed, &h, "tools/call").await,
+            Err(McpError::Internal(_))
+        ));
     }
 }

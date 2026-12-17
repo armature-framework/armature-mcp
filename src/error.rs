@@ -36,6 +36,10 @@ pub enum McpError {
     #[error("Parse error: {0}")]
     ParseError(String),
 
+    /// The request carried no valid credentials (HTTP `401`).
+    #[error("Unauthorized: {0}")]
+    Unauthorized(String),
+
     /// The caller is authenticated but lacks a scope the tool, resource or
     /// prompt requires.
     #[error("Forbidden: {0}")]
@@ -57,6 +61,7 @@ impl McpError {
             McpError::ToolExecutionFailed(_) => -32000,
             McpError::Serialization(_) => -32700,
             McpError::Forbidden(_) => -32003,
+            McpError::Unauthorized(_) => -32001,
         }
     }
 }

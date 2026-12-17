@@ -143,6 +143,7 @@
 pub mod auth;
 pub mod controller;
 pub mod error;
+pub mod metadata;
 pub mod prompt;
 pub mod resource;
 pub mod service;
@@ -162,6 +163,7 @@ pub use auth::{
 };
 pub use controller::{McpController, McpRouterExt};
 pub use error::{McpError, Result};
+pub use metadata::ProtectedResourceMetadata;
 pub use prompt::{McpPromptEntry, McpPromptProvider, McpPromptRegistry, PromptHandlerFnPtr};
 pub use resource::{McpResourceEntry, McpResourceProvider, McpResourceRegistry};
 pub use service::{MCP_PROTOCOL_VERSION, McpConfig, McpService};
@@ -173,6 +175,7 @@ pub mod prelude {
     pub use crate::auth::{ApiTokenAuth, JwtAuth, McpAuthConfig, McpAuthContext, OAuth2Auth};
     pub use crate::controller::{McpController, McpRouterExt};
     pub use crate::error::{McpError, Result};
+    pub use crate::metadata::ProtectedResourceMetadata;
     pub use crate::prompt::{McpPromptEntry, McpPromptProvider, McpPromptRegistry};
     pub use crate::resource::{McpResourceEntry, McpResourceProvider, McpResourceRegistry};
     pub use crate::service::{McpConfig, McpService};

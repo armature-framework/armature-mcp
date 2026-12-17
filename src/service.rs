@@ -4,6 +4,7 @@
 
 use crate::auth::{McpAuthConfig, McpAuthContext, authenticate};
 use crate::error::{McpError, Result};
+use crate::metadata::ProtectedResourceMetadata;
 use crate::prompt::{McpPromptProvider, McpPromptRegistry};
 use crate::resource::{McpResourceProvider, McpResourceRegistry};
 use crate::tool::{McpToolProvider, McpToolRegistry};
@@ -75,6 +76,10 @@ pub struct McpConfig {
     pub allowed_origins: Vec<String>,
     /// Host names accepted in the `Host` header (`None` = any host).
     pub allowed_hosts: Option<Vec<String>>,
+    /// RFC 9728 protected-resource metadata. When set it is served at
+    /// `/.well-known/oauth-protected-resource` and advertised in the
+    /// `WWW-Authenticate` header of `401` responses.
+    pub resource_metadata: Option<ProtectedResourceMetadata>,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -88,6 +93,7 @@ impl std::fmt::Debug for McpConfig {
             .field("auth", &self.auth)
             .field("allowed_origins", &self.allowed_origins)
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("resource_metadata", &self.resource_metadata)
             .finish()
     }
 }
@@ -109,6 +115,7 @@ impl McpConfig {
                     .map(|h| h.to_string())
                     .collect(),
             ),
+            resource_metadata: None,
         }
     }
 
@@ -138,6 +145,27 @@ impl McpConfig {
     pub fn with_auth(mut self, auth: McpAuthConfig) -> Self {
         self.auth = auth;
         self
+    }
+
+    /// Advertise OAuth protected-resource metadata (RFC 9728): served
+    /// unauthenticated at `/.well-known/oauth-protected-resource` and linked
+    /// from the `WWW-Authenticate` header of `401` responses.
+    pub fn with_resource_metadata(mut self, meta: ProtectedResourceMetadata) -> Self {
+        self.resource_metadata = Some(meta);
+        self
+    }
+
+    /// The configured protected-resource metadata, if any.
+    pub fn resource_metadata(&self) -> Option<&ProtectedResourceMetadata> {
+        self.resource_metadata.as_ref()
+    }
+
+    /// URL of the protected-resource metadata document:
+    /// `{origin}/.well-known/oauth-protected-resource{path}`.
+    pub fn resource_metadata_url(&self) -> Option<String> {
+        self.resource_metadata
+            .as_ref()
+            .map(ProtectedResourceMetadata::well_known_url)
     }
 
     /// Browser origins (`scheme://host[:port]`, exact match) allowed to call
@@ -359,27 +387,60 @@ impl McpService {
     /// neither its result nor any error it produced is sent back. Callers
     /// must emit an empty response body in that case (the HTTP controller
     /// answers `204 No Content`).
+    ///
+    /// An authentication failure is reported as a JSON-RPC error here; use
+    /// [`Self::handle_request_checked`] to receive it as
+    /// [`McpError::Unauthorized`] instead (e.g. to answer HTTP `401`).
     pub async fn handle_request(
         &self,
         request: JsonRpcRequest,
         headers: &HashMap<String, String>,
     ) -> Option<JsonRpcResponse> {
         let id = request.id.clone();
+        match self.handle_request_checked(request, headers).await {
+            Ok(response) => response,
+            Err(e) => {
+                id.as_ref()?;
+                Some(JsonRpcResponse::error(
+                    id,
+                    JsonRpcError::new(e.to_error_code(), e.to_string()),
+                ))
+            }
+        }
+    }
 
-        let outcome = self
-            .dispatch_method(&request.method, request.params, headers)
-            .await;
+    /// Like [`Self::handle_request`], but returns `Err(McpError::Unauthorized)`
+    /// when authentication fails, before anything is dispatched (notifications
+    /// included). All other errors stay JSON-RPC error responses.
+    pub async fn handle_request_checked(
+        &self,
+        request: JsonRpcRequest,
+        headers: &HashMap<String, String>,
+    ) -> Result<Option<JsonRpcResponse>> {
+        let id = request.id.clone();
+
+        // Authenticate once, with the method name, before any dispatch.
+        let outcome = match authenticate(&self.config.auth, headers, &request.method).await {
+            Err(e @ McpError::Unauthorized(_)) => return Err(e),
+            Err(e) => Err(e),
+            Ok(ctx) => {
+                self.dispatch_method(&request.method, request.params, &ctx)
+                    .await
+            }
+        };
 
         // Dispatch happens first (side effects still apply), the reply is
         // then suppressed for notifications.
-        id.as_ref()?;
+        if id.is_none() {
+            return Ok(None);
+        }
 
-        Some(match outcome {
+        Ok(Some(match outcome {
             Ok(result) => JsonRpcResponse::success(id, result),
             Err(e) => {
                 JsonRpcResponse::error(id, JsonRpcError::new(e.to_error_code(), e.to_string()))
             }
-        })
+        }))
     }
 
     /// Handle a raw JSON request body with headers, returning the serialized
@@ -387,29 +448,51 @@ impl McpService {
     /// therefore must not be answered.
     ///
     /// Parses directly out of the caller's byte buffer, so an HTTP handler
-    /// need not copy the request body first.
+    /// need not copy the request body first. An authentication failure is
+    /// encoded as a JSON-RPC error body; see [`Self::handle_bytes_checked`]
+    /// to receive it as [`McpError::Unauthorized`].
     pub async fn handle_bytes(
         &self,
         body: &[u8],
         headers: &HashMap<String, String>,
     ) -> Option<String> {
+        match self.handle_bytes_checked(body, headers).await {
+            Ok(response) => response,
+            Err(e) => Some(encode_response(JsonRpcResponse::error(
+                None,
+                JsonRpcError::new(e.to_error_code(), e.to_string()),
+            ))),
+        }
+    }
+
+    /// Like [`Self::handle_bytes`], but returns `Err(McpError::Unauthorized)`
+    /// when authentication fails, **before** any dispatch (notifications
+    /// included), so the transport can answer HTTP `401`.
+    pub async fn handle_bytes_checked(
+        &self,
+        body: &[u8],
+        headers: &HashMap<String, String>,
+    ) -> Result<Option<String>> {
         // A top-level JSON array is a JSON-RPC batch. Batching is not
         // supported (documented at the crate root). The payload is
         // well-formed JSON, so `-32600 Invalid Request` is the honest code
         // here — `-32700 Parse error` would misreport it.
         if body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'[') {
-            return Some(encode_response(JsonRpcResponse::error(
+            return Ok(Some(encode_response(JsonRpcResponse::error(
                 None,
                 JsonRpcError::invalid_request("Batch requests are not supported"),
-            )));
+            ))));
         }
 
         let response = match serde_json::from_slice::<JsonRpcRequest>(body) {
-            Ok(req) => self.handle_request(req, headers).await?,
+            Ok(req) => match self.handle_request_checked(req, headers).await? {
+                Some(response) => response,
+                None => return Ok(None),
+            },
             Err(e) => JsonRpcResponse::error(None, JsonRpcError::parse_error(e.to_string())),
         };
 
-        Some(encode_response(response))
+        Ok(Some(encode_response(response)))
     }
 
     /// Handle a raw JSON request string with headers. See [`Self::handle_bytes`]
@@ -427,20 +510,18 @@ impl McpService {
         &self,
         method: &str,
         params: Option<Value>,
-        headers: &HashMap<String, String>,
+        auth_context: &McpAuthContext,
     ) -> Result<Value> {
-        // Authenticate the request, then authorize the specific tool /
-        // resource / prompt against the resulting context.
-        let auth_context = authenticate(&self.config.auth, headers, method).await?;
-
+        // Authentication already happened; tools / resources / prompts are
+        // authorized against `auth_context` as they are dispatched.
         match method {
             "initialize" => self.handle_initialize(params),
             "tools/list" => self.handle_tools_list(params),
-            "tools/call" => self.handle_tools_call(params, &auth_context).await,
+            "tools/call" => self.handle_tools_call(params, auth_context).await,
             "resources/list" => self.handle_resources_list(params),
-            "resources/read" => self.handle_resources_read(params, &auth_context).await,
+            "resources/read" => self.handle_resources_read(params, auth_context).await,
             "prompts/list" => self.handle_prompts_list(params),
-            "prompts/get" => self.handle_prompts_get(params, &auth_context).await,
+            "prompts/get" => self.handle_prompts_get(params, auth_context).await,
             "ping" => Ok(serde_json::json!({})),
             // Handshake/lifecycle notifications every MCP client sends. They
             // carry no `id`, so `handle_request` discards this result; the
