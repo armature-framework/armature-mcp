@@ -83,6 +83,55 @@ impl McpAuthMethod {
             _ => false,
         }
     }
+
+    /// Scopes the authentication step itself requires (union across `AnyOf`
+    /// alternatives). Used for the `scope` parameter of a `403`
+    /// `insufficient_scope` challenge. A `Custom` authenticator is opaque and
+    /// contributes none.
+    pub fn required_scopes(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut add = |scopes: &[String]| {
+            for s in scopes {
+                if !out.contains(s) {
+                    out.push(s.clone());
+                }
+            }
+        };
+        match self {
+            Self::ApiToken(a) => add(&a.required_scopes),
+            Self::Jwt(a) => add(&a.required_scopes),
+            Self::OAuth2(a) => add(&a.required_scopes),
+            Self::AnyOf(methods) => {
+                for m in methods {
+                    add(&m.required_scopes());
+                }
+            }
+            Self::InsecureNone | Self::Custom(_) => {}
+        }
+        out
+    }
+
+    /// Names of the request headers this method reads credentials from, so a
+    /// transport can tell "no credentials" from "rejected credentials".
+    /// `Authorization` for everything except an `ApiTokenAuth` with a custom
+    /// header; a `Custom` authenticator is opaque and reports `Authorization`.
+    pub fn credential_headers(&self) -> Vec<String> {
+        let mut out = vec!["Authorization".to_string()];
+        let mut push = |h: &str| {
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(h)) {
+                out.push(h.to_string());
+            }
+        };
+        fn walk(m: &McpAuthMethod, push: &mut dyn FnMut(&str)) {
+            match m {
+                McpAuthMethod::ApiToken(a) => push(&a.header_name),
+                McpAuthMethod::AnyOf(ms) => ms.iter().for_each(|m| walk(m, push)),
+                _ => {}
+            }
+        }
+        walk(self, &mut push);
+        out
+    }
 }
 
 impl std::fmt::Debug for McpAuthMethod {
@@ -711,6 +760,15 @@ impl McpAuthConfig {
     }
 }
 
+/// A valid credential that lacks a scope the authentication step requires
+/// (HTTP `403`, `insufficient_scope`). Never mentions the token.
+fn insufficient_scope(required: &[String]) -> McpError {
+    McpError::Forbidden(format!(
+        "Insufficient scopes, required: {}",
+        required.join(" ")
+    ))
+}
+
 fn authorize_scopes(
     required: Option<&Vec<String>>,
     ctx: &McpAuthContext,
@@ -843,7 +901,7 @@ async fn authenticate_api_token(
         .clone();
 
     if !auth.required_scopes.iter().all(|s| scopes.contains(s)) {
-        return Err(McpError::Unauthorized("Insufficient scopes".into()));
+        return Err(insufficient_scope(&auth.required_scopes));
     }
 
     Ok(McpAuthContext {
@@ -960,14 +1018,6 @@ async fn authenticate_jwt(
     // Extract scopes
     let scopes = extract_scopes(&claims, &auth.scope_claim);
 
-    // Check required scopes
-    if !auth.required_scopes.is_empty() {
-        let has_required = auth.required_scopes.iter().all(|s| scopes.contains(s));
-        if !has_required {
-            return Err(McpError::Unauthorized("Insufficient scopes".into()));
-        }
-    }
-
     // Validate issuer if configured
     if let Some(expected_iss) = &auth.issuer {
         let actual_iss = claims.get("iss").and_then(|v| v.as_str());
@@ -998,6 +1048,15 @@ async fn authenticate_jwt(
             .as_secs() as i64;
         if exp < now {
             return Err(McpError::Unauthorized("JWT has expired".into()));
+        }
+    }
+
+    // Required scopes last: only a token that is otherwise valid can be
+    // "valid but lacking a scope" (403), anything else is a 401.
+    if !auth.required_scopes.is_empty() {
+        let has_required = auth.required_scopes.iter().all(|s| scopes.contains(s));
+        if !has_required {
+            return Err(insufficient_scope(&auth.required_scopes));
         }
     }
 
@@ -1112,7 +1171,7 @@ fn check_required_scopes(auth: &OAuth2Auth, scopes: &[String]) -> Result<()> {
             .iter()
             .all(|s| scopes.iter().any(|granted| granted == s || granted == "*"));
         if !has_required {
-            return Err(McpError::Unauthorized("Insufficient scopes".into()));
+            return Err(insufficient_scope(&auth.required_scopes));
         }
     }
     Ok(())
@@ -2197,5 +2256,92 @@ mod tests {
             authenticate(&mixed, &h, "tools/call").await,
             Err(McpError::Internal(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn insufficient_scope_is_forbidden_not_unauthorized() {
+        let config = McpAuthConfig::api_token(
+            ApiTokenAuth::new()
+                .with_tokens(vec!["good"])
+                .with_granted_scopes(["mcp:read"])
+                .with_scopes(["mcp:write"]),
+        );
+        let err = authenticate(&config, &bearer_headers("good"), "tools/call")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpError::Forbidden(_)), "{err:?}");
+        assert_eq!(err.to_error_code(), -32003);
+        // A wrong token is still a 401-class failure.
+        assert!(matches!(
+            authenticate(&config, &bearer_headers("nope"), "tools/call").await,
+            Err(McpError::Unauthorized(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn jwt_scope_shortfall_is_forbidden_but_bad_issuer_is_unauthorized() {
+        let secret = "Zq3v9Lw2Rk8Xp1Tn6Yb4Hc7Md0Fs5Gj2Ab";
+        let token = mint_jwt(secret, "u", "mcp:read", 3600);
+        let auth = JwtAuth::new()
+            .with_secret(secret)
+            .with_scopes(["mcp:write"]);
+        assert!(matches!(
+            authenticate_jwt(&auth, &bearer_headers(&token)).await,
+            Err(McpError::Forbidden(_))
+        ));
+        // Wrong issuer AND missing scope: the token is not valid, so 401.
+        let auth = auth.with_issuer("someone-else");
+        assert!(matches!(
+            authenticate_jwt(&auth, &bearer_headers(&token)).await,
+            Err(McpError::Unauthorized(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn jwt_and_oauth2_rejections_never_echo_the_token() {
+        let secret_token = "hunter2-jwt-secret-token";
+        let auth = JwtAuth::new().with_secret("Zq3v9Lw2Rk8Xp1Tn6Yb4Hc7Md0Fs5Gj2Ab");
+        let err = authenticate_jwt(&auth, &bearer_headers(secret_token))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpError::Unauthorized(_)));
+        assert!(!err.to_string().contains(secret_token), "{err}");
+
+        // Validly shaped JWT signed with the wrong key.
+        let forged = mint_jwt("Pm7Kd2Vx9Qa4Wn1Ej6Ru3Ty8Bh5Lc0Gz", "x", "mcp:read", 3600);
+        let err = authenticate_jwt(&auth, &bearer_headers(&forged))
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains(&forged), "{err}");
+
+        // OAuth2: user-info endpoint rejects the token.
+        let url = spawn_stub_server(401, "{}").await;
+        let oauth = OAuth2Auth::new().with_user_info(url);
+        let tok = "hunter2-oauth-secret-token";
+        let err = authenticate_oauth2(&oauth, &bearer_headers(tok))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpError::Unauthorized(_)), "{err:?}");
+        assert!(!err.to_string().contains(tok), "{err}");
+
+        // OAuth2: wrong scheme.
+        let mut h = HashMap::new();
+        h.insert("Authorization".to_string(), format!("Token {tok}"));
+        let err = authenticate_oauth2(&oauth, &h).await.unwrap_err();
+        assert!(!err.to_string().contains(tok), "{err}");
+    }
+
+    #[test]
+    fn credential_headers_and_required_scopes_follow_the_method() {
+        let m = McpAuthMethod::AnyOf(vec![
+            McpAuthMethod::ApiToken(
+                ApiTokenAuth::new()
+                    .with_header("X-API-Key")
+                    .with_scopes(["a"]),
+            ),
+            McpAuthMethod::Jwt(JwtAuth::new().with_scopes(["a", "b"])),
+        ]);
+        assert_eq!(m.credential_headers(), ["Authorization", "X-API-Key"]);
+        assert_eq!(m.required_scopes(), ["a", "b"]);
     }
 }

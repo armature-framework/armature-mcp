@@ -91,32 +91,72 @@ impl McpController {
             // JSON-RPC 2.0 §4.1: a notification gets no reply at all, so
             // there is no body to send back.
             Ok(None) => Ok(HttpResponse::no_content()),
-            Err(e) => Ok(self.unauthorized_response(&e, &headers)),
+            Err(e) => match self.auth_failure_response(&e, &headers) {
+                Some(resp) => Ok(resp),
+                // Not a credential problem: a JSON-RPC error, HTTP 200.
+                None => {
+                    tracing::error!(error = %e, "MCP request failed");
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {"code": e.to_error_code(), "message": e.to_string()},
+                    });
+                    Ok(HttpResponse::ok()
+                        .with_header("Content-Type".to_string(), "application/json".to_string())
+                        .with_body(body.to_string().into_bytes()))
+                }
+            },
         }
     }
 
-    /// Build the `401` for an authentication failure: a `WWW-Authenticate:
-    /// Bearer` challenge (RFC 6750 / RFC 9728) plus a JSON-RPC error body with
-    /// `id: null`. With no credentials presented the challenge is bare (plus
-    /// `resource_metadata` when configured); with rejected credentials it adds
-    /// `error="invalid_token"`. The body carries the error's message, which
+    /// Map an authentication-step failure to its HTTP response, or `None`
+    /// when the error is not a credential problem.
+    ///
+    /// - [`McpError::Unauthorized`] → `401` with `WWW-Authenticate: Bearer`
+    ///   (RFC 6750 / RFC 9728). With no credentials presented the challenge is
+    ///   bare (plus `resource_metadata` when configured); with rejected
+    ///   credentials it adds `error="invalid_token"`. "Presented" means the
+    ///   `Authorization` header or any credential header the configured method
+    ///   reads (e.g. an `ApiTokenAuth` custom header); a `Custom`
+    ///   authenticator is opaque and only `Authorization` is considered.
+    /// - [`McpError::Forbidden`] → `403` with `error="insufficient_scope"` and
+    ///   the required `scope`, so OAuth clients step up instead of discarding
+    ///   a valid token.
+    ///
+    /// The JSON-RPC error body (`id: null`) carries the error's message, which
     /// never contains the presented token.
-    fn unauthorized_response(
+    fn auth_failure_response(
         &self,
         error: &McpError,
         headers: &std::collections::HashMap<String, String>,
-    ) -> HttpResponse {
-        let presented = headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("authorization"));
-
+    ) -> Option<HttpResponse> {
+        let config = self.service.config();
         let mut params = Vec::new();
-        if presented {
-            params.push(r#"error="invalid_token""#.to_string());
-        }
-        if let Some(url) = self.service.config().resource_metadata_url() {
-            let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
-            params.push(format!(r#"resource_metadata="{escaped}""#));
+        let status = match error {
+            McpError::Unauthorized(_) => {
+                let presented = config
+                    .auth
+                    .method
+                    .credential_headers()
+                    .iter()
+                    .any(|name| headers.keys().any(|k| k.eq_ignore_ascii_case(name)));
+                if presented {
+                    params.push(r#"error="invalid_token""#.to_string());
+                }
+                401
+            }
+            McpError::Forbidden(_) => {
+                params.push(r#"error="insufficient_scope""#.to_string());
+                let required = config.auth.method.required_scopes();
+                if !required.is_empty() {
+                    params.push(format!(r#"scope="{}""#, quote_escape(&required.join(" "))));
+                }
+                403
+            }
+            _ => return None,
+        };
+        if let Some(url) = config.resource_metadata_url() {
+            params.push(format!(r#"resource_metadata="{}""#, quote_escape(&url)));
         }
         let challenge = if params.is_empty() {
             "Bearer".to_string()
@@ -130,10 +170,12 @@ impl McpController {
             "error": {"code": error.to_error_code(), "message": error.to_string()},
         });
 
-        HttpResponse::new(401)
-            .with_header("WWW-Authenticate".to_string(), challenge)
-            .with_header("Content-Type".to_string(), "application/json".to_string())
-            .with_body(body.to_string().into_bytes())
+        Some(
+            HttpResponse::new(status)
+                .with_header("WWW-Authenticate".to_string(), challenge)
+                .with_header("Content-Type".to_string(), "application/json".to_string())
+                .with_body(body.to_string().into_bytes()),
+        )
     }
 
     /// Authenticate a GET request against the configured [`McpAuthConfig`],
@@ -153,10 +195,16 @@ impl McpController {
         let headers: std::collections::HashMap<String, String> = req.headers.clone().into();
         match self.service.authenticate(&headers, jsonrpc_method).await {
             Ok(_) => Ok(None),
-            Err(e @ McpError::Unauthorized(_)) => {
-                Ok(Some(self.unauthorized_response(&e, &headers)))
-            }
-            Err(e) => Err(Error::Internal(e.to_string())),
+            Err(e) => match self.auth_failure_response(&e, &headers) {
+                Some(resp) => Ok(Some(resp)),
+                None => {
+                    // Detail goes to the log, not to the caller.
+                    tracing::error!(error = %e, "MCP authentication failed internally");
+                    Err(Error::Internal(
+                        "Authentication service unavailable".to_string(),
+                    ))
+                }
+            },
         }
     }
 
@@ -258,6 +306,11 @@ impl McpController {
     }
 }
 
+/// Escape a value for use inside a quoted-string header parameter.
+fn quote_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Extension trait to add MCP routes to a Router
 pub trait McpRouterExt {
     /// Add MCP endpoint routes with authentication
@@ -303,12 +356,22 @@ impl McpRouterExt for armature_core::routing::Router {
         });
 
         // GET /.well-known/oauth-protected-resource[/mcp] - RFC 9728 metadata
-        for path in [
-            "/.well-known/oauth-protected-resource",
-            "/.well-known/oauth-protected-resource/mcp",
-        ] {
+        // Mounted at the bare root, `/mcp`, and the path derived from the
+        // configured resource (what `WWW-Authenticate` advertises), e.g.
+        // `/.well-known/oauth-protected-resource/v1/mcp`.
+        let mut metadata_paths = vec![
+            "/.well-known/oauth-protected-resource".to_string(),
+            "/.well-known/oauth-protected-resource/mcp".to_string(),
+        ];
+        if let Some(meta) = controller.service().config().resource_metadata() {
+            let derived = meta.well_known_path();
+            if !metadata_paths.contains(&derived) {
+                metadata_paths.push(derived);
+            }
+        }
+        for path in metadata_paths {
             let ctrl = controller.clone();
-            self.get(path, move |req: HttpRequest| {
+            self.get(&path, move |req: HttpRequest| {
                 let ctrl = ctrl.clone();
                 async move { ctrl.handle_protected_resource_metadata(req).await }
             });
@@ -823,5 +886,116 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.status_code(), 403);
+    }
+
+    fn scoped_config() -> McpConfig {
+        McpConfig::new(
+            McpAuthConfig::api_token(
+                ApiTokenAuth::new()
+                    .with_tokens(vec!["secret-token"])
+                    .with_granted_scopes(["mcp:read"])
+                    .with_scopes(["mcp:read", "mcp:write"]),
+            )
+            .allow_init_unauthenticated(false),
+        )
+        .with_resource_metadata(ProtectedResourceMetadata::new(
+            "http://localhost/mcp",
+            "http://localhost",
+        ))
+    }
+
+    #[tokio::test]
+    async fn valid_token_missing_required_scope_is_403_insufficient_scope() {
+        let controller = McpController::with_config(scoped_config());
+        let mut req = post_request(INIT);
+        req.headers
+            .insert("Authorization", "Bearer secret-token".to_string());
+        let resp = controller.handle_request(req).await.unwrap();
+        assert_eq!(resp.status, 403);
+        assert_eq!(
+            www_authenticate(&resp),
+            format!(
+                r#"Bearer error="insufficient_scope", scope="mcp:read mcp:write", resource_metadata="{META_URL}""#
+            )
+        );
+        assert_eq!(body_json(&resp)["error"]["code"], -32003);
+
+        // Same on GET.
+        let resp = controller
+            .handle_list_tools(get_request_with_auth("/mcp/tools", "Bearer secret-token"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 403);
+        assert!(www_authenticate(&resp).contains(r#"error="insufficient_scope""#));
+    }
+
+    /// Per-tool authorization stays a JSON-RPC -32003 with HTTP 200.
+    #[tokio::test]
+    async fn per_tool_scope_denial_stays_jsonrpc_200() {
+        let controller = McpController::with_config(McpConfig::new(
+            McpAuthConfig::insecure_none().require_tool_scopes("dyn_tool", ["admin"]),
+        ));
+        let resp = controller
+            .handle_request(post_request(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dyn_tool","arguments":{}}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(body_json(&resp)["error"]["code"], -32003);
+    }
+
+    #[tokio::test]
+    async fn rejected_key_in_custom_header_is_invalid_token() {
+        let config = McpConfig::new(
+            McpAuthConfig::api_token(
+                ApiTokenAuth::new()
+                    .with_tokens(vec!["k"])
+                    .with_header("X-API-Key")
+                    .with_prefix(""),
+            )
+            .allow_init_unauthenticated(false),
+        );
+        let controller = McpController::with_config(config);
+        let mut req = post_request(INIT);
+        req.headers.insert("X-API-Key", "wrong".to_string());
+        let resp = controller.handle_request(req).await.unwrap();
+        assert_eq!(resp.status, 401);
+        assert_eq!(www_authenticate(&resp), r#"Bearer error="invalid_token""#);
+    }
+
+    #[tokio::test]
+    async fn get_authenticator_internal_error_is_generic_500() {
+        let controller = McpController::with_config(McpConfig::new(
+            McpAuthConfig::custom(Arc::new(BrokenAuth)).allow_init_unauthenticated(false),
+        ));
+        let err = controller
+            .handle_list_tools(get_request("/mcp/tools"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), 500);
+        assert!(!err.to_string().contains("db down"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn metadata_is_mounted_at_the_advertised_nested_path() {
+        use crate::McpRouterExt;
+        let config = token_config().with_resource_metadata(ProtectedResourceMetadata::new(
+            "http://localhost/v1/mcp",
+            "http://localhost",
+        ));
+        assert_eq!(
+            config.resource_metadata_url().unwrap(),
+            "http://localhost/.well-known/oauth-protected-resource/v1/mcp"
+        );
+        let router = armature_core::routing::Router::new().with_mcp_config(config);
+        for path in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-protected-resource/v1/mcp",
+        ] {
+            let resp = router.route(get_request(path)).await.unwrap();
+            assert_eq!(resp.status, 200, "{path}");
+        }
     }
 }

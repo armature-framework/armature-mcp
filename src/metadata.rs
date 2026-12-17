@@ -79,17 +79,30 @@ impl ProtectedResourceMetadata {
     /// `https://api.example.com/mcp` →
     /// `https://api.example.com/.well-known/oauth-protected-resource/mcp`.
     pub fn well_known_url(&self) -> String {
-        let (origin, path) = match self.resource.split_once("://") {
+        let origin = match self.resource.split_once("://") {
             Some((scheme, rest)) => {
                 let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                let path_and_more = &rest[end..];
-                let path = path_and_more.split(['?', '#']).next().unwrap_or_default();
-                (format!("{scheme}://{}", &rest[..end]), path)
+                format!("{scheme}://{}", &rest[..end])
             }
-            None => (self.resource.clone(), ""),
+            None => self.resource.clone(),
         };
-        let path = path.trim_end_matches('/');
-        format!("{origin}/.well-known/oauth-protected-resource{path}")
+        format!("{origin}{}", self.well_known_path())
+    }
+
+    /// The path component of [`Self::well_known_url`]:
+    /// `/.well-known/oauth-protected-resource{resource path}`.
+    pub fn well_known_path(&self) -> String {
+        let path = match self.resource.split_once("://") {
+            Some((_, rest)) => {
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                rest[end..].split(['?', '#']).next().unwrap_or_default()
+            }
+            None => "",
+        };
+        format!(
+            "/.well-known/oauth-protected-resource{}",
+            path.trim_end_matches('/')
+        )
     }
 }
 

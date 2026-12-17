@@ -13,6 +13,27 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+/// Parse a request body into a [`JsonRpcRequest`], or the JSON-RPC error
+/// response to send instead (batch / malformed).
+fn parse_body(body: &[u8]) -> std::result::Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+    // A top-level JSON array is a JSON-RPC batch. Batching is not
+    // supported (documented at the crate root). The payload is
+    // well-formed JSON, so `-32600 Invalid Request` is the honest code
+    // here — `-32700 Parse error` would misreport it.
+    if body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'[') {
+        return Err(Box::new(JsonRpcResponse::error(
+            None,
+            JsonRpcError::invalid_request("Batch requests are not supported"),
+        )));
+    }
+    serde_json::from_slice::<JsonRpcRequest>(body).map_err(|e| {
+        Box::new(JsonRpcResponse::error(
+            None,
+            JsonRpcError::parse_error(e.to_string()),
+        ))
+    })
+}
+
 /// MCP protocol version
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -410,8 +431,11 @@ impl McpService {
     }
 
     /// Like [`Self::handle_request`], but returns `Err(McpError::Unauthorized)`
-    /// when authentication fails, before anything is dispatched (notifications
-    /// included). All other errors stay JSON-RPC error responses.
+    /// when authentication fails (or `Err(McpError::Forbidden)` when a valid
+    /// credential lacks a scope the authentication step requires), before
+    /// anything is dispatched (notifications included). All other errors stay
+    /// JSON-RPC error responses. Per-tool/resource/prompt scope checks are
+    /// *not* part of this: they remain JSON-RPC `-32003` errors.
     pub async fn handle_request_checked(
         &self,
         request: JsonRpcRequest,
@@ -421,7 +445,9 @@ impl McpService {
 
         // Authenticate once, with the method name, before any dispatch.
         let outcome = match authenticate(&self.config.auth, headers, &request.method).await {
-            Err(e @ McpError::Unauthorized(_)) => return Err(e),
+            // Authentication-step failures (no/invalid credentials, or a valid
+            // credential lacking a required scope) surface to the transport.
+            Err(e @ (McpError::Unauthorized(_) | McpError::Forbidden(_))) => return Err(e),
             Err(e) => Err(e),
             Ok(ctx) => {
                 self.dispatch_method(&request.method, request.params, &ctx)
@@ -456,13 +482,14 @@ impl McpService {
         body: &[u8],
         headers: &HashMap<String, String>,
     ) -> Option<String> {
-        match self.handle_bytes_checked(body, headers).await {
-            Ok(response) => response,
-            Err(e) => Some(encode_response(JsonRpcResponse::error(
-                None,
-                JsonRpcError::new(e.to_error_code(), e.to_string()),
-            ))),
-        }
+        // Route through `handle_request` (not the checked variant) so an
+        // authentication failure keeps the request's own `id` and a failing
+        // notification stays unanswered (JSON-RPC 2.0 §4.1).
+        let response = match parse_body(body) {
+            Ok(req) => self.handle_request(req, headers).await?,
+            Err(response) => *response,
+        };
+        Some(encode_response(response))
     }
 
     /// Like [`Self::handle_bytes`], but returns `Err(McpError::Unauthorized)`
@@ -473,23 +500,12 @@ impl McpService {
         body: &[u8],
         headers: &HashMap<String, String>,
     ) -> Result<Option<String>> {
-        // A top-level JSON array is a JSON-RPC batch. Batching is not
-        // supported (documented at the crate root). The payload is
-        // well-formed JSON, so `-32600 Invalid Request` is the honest code
-        // here — `-32700 Parse error` would misreport it.
-        if body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'[') {
-            return Ok(Some(encode_response(JsonRpcResponse::error(
-                None,
-                JsonRpcError::invalid_request("Batch requests are not supported"),
-            ))));
-        }
-
-        let response = match serde_json::from_slice::<JsonRpcRequest>(body) {
+        let response = match parse_body(body) {
             Ok(req) => match self.handle_request_checked(req, headers).await? {
                 Some(response) => response,
                 None => return Ok(None),
             },
-            Err(e) => JsonRpcResponse::error(None, JsonRpcError::parse_error(e.to_string())),
+            Err(response) => *response,
         };
 
         Ok(Some(encode_response(response)))
@@ -1103,6 +1119,41 @@ mod tests {
         // error must not be sent back either.
         let json = r#"{"jsonrpc":"2.0","method":"totally/unknown"}"#;
         assert_eq!(service.handle_json(json, &empty_headers()).await, None);
+    }
+
+    fn token_service() -> McpService {
+        use crate::auth::ApiTokenAuth;
+        McpService::with_config(McpConfig::new(
+            McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(vec!["good"]))
+                .allow_init_unauthenticated(false),
+        ))
+    }
+
+    /// `handle_json` / `handle_bytes` keep their pre-401 contract: an auth
+    /// failure on a notification is silent (JSON-RPC §4.1)...
+    #[tokio::test]
+    async fn handle_json_auth_failure_on_notification_is_none() {
+        let service = token_service();
+        let json = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert_eq!(service.handle_json(json, &empty_headers()).await, None);
+        // ...while the checked variant still reports it.
+        assert!(matches!(
+            service
+                .handle_bytes_checked(json.as_bytes(), &empty_headers())
+                .await,
+            Err(McpError::Unauthorized(_))
+        ));
+    }
+
+    /// ...and an auth failure on a request keeps that request's own id.
+    #[tokio::test]
+    async fn handle_json_auth_failure_keeps_request_id() {
+        let service = token_service();
+        let json = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+        let body = service.handle_json(json, &empty_headers()).await.unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], 7);
+        assert_eq!(v["error"]["code"], -32001);
     }
 
     /// The handshake notifications are recognised methods, so a client that
