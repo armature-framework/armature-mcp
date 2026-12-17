@@ -1502,6 +1502,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn template_scope_protects_concrete_reads() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new()
+                .add_token_with_scopes("reader", ["mcp:read"])
+                .add_token_with_scopes("crm", ["crm:read"]),
+        )
+        .require_resource_scopes("crm://contacts/{id}", ["crm:read"]);
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+        let read = || {
+            JsonRpcRequest::new("resources/read")
+                .with_params(serde_json::json!({ "uri": "crm://contacts/123" }))
+        };
+
+        let denied = expect_response(service.handle_request(read(), &bearer("reader")).await);
+        assert_eq!(denied.error.unwrap().code, -32003);
+
+        let allowed = expect_response(service.handle_request(read(), &bearer("crm")).await);
+        assert!(allowed.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn templates_list_dispatches_like_resources_list_when_resources_disabled() {
+        // `resources/list` is not gated on `enable_resources` (the flag only
+        // controls the advertised capability); templates match it.
+        let service = McpService::with_config(
+            McpConfig::new(McpAuthConfig::insecure_none()).with_resources(false),
+        )
+        .with_resource_provider(Arc::new(ContactTemplateProvider));
+        for method in ["resources/list", "resources/templates/list"] {
+            let response = expect_response(
+                service
+                    .handle_request(JsonRpcRequest::new(method), &empty_headers())
+                    .await,
+            );
+            assert!(response.error.is_none(), "{method}");
+        }
+    }
+
+    #[tokio::test]
     async fn templated_uri_read_reaches_provider() {
         let service = test_service().with_resource_provider(Arc::new(ContactTemplateProvider));
         let request = JsonRpcRequest::new("resources/read")

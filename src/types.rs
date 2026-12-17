@@ -493,7 +493,9 @@ pub struct ResourceTemplateDefinition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceTemplatesListResult {
+    /// The templates on this page.
     pub resource_templates: Vec<ResourceTemplateDefinition>,
+    /// Opaque cursor for the next page, absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }

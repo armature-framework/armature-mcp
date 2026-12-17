@@ -745,7 +745,13 @@ impl McpAuthConfig {
 
     /// Check that `ctx` may read resource `uri`.
     pub fn authorize_resource(&self, ctx: &McpAuthContext, uri: &str) -> Result<()> {
-        authorize_scopes(self.resource_scopes.get(uri), ctx, "resource", uri)
+        if self.permits_resource(ctx, uri) {
+            Ok(())
+        } else {
+            Err(McpError::Forbidden(format!(
+                "insufficient scope for resource '{uri}'"
+            )))
+        }
     }
 
     /// Check that `ctx` may get prompt `name`.
@@ -761,8 +767,15 @@ impl McpAuthConfig {
 
     /// Whether `ctx` may read resource `uri`; same rule as
     /// [`authorize_resource`](Self::authorize_resource).
+    ///
+    /// The requirement registered for `uri` itself applies, and so does every
+    /// requirement keyed by a URI template (a key containing `{`) that
+    /// matches `uri`; all of them must pass.
     pub fn permits_resource(&self, ctx: &McpAuthContext, uri: &str) -> bool {
-        permits_scopes(self.resource_scopes.get(uri), ctx)
+        self.resource_scopes.iter().all(|(key, required)| {
+            let applies = key == uri || (key.contains('{') && uri_template_matches(key, uri));
+            !applies || ctx.has_all_scopes(required)
+        })
     }
 
     /// Whether `ctx` may get prompt `name`; same rule as
@@ -776,6 +789,44 @@ impl McpAuthConfig {
 /// (HTTP `403`, `insufficient_scope`). Never mentions the token.
 fn insufficient_scope(required: &[String]) -> McpError {
     McpError::InsufficientScope(required.to_vec())
+}
+
+/// Match `uri` against an RFC 6570 level-1 template: literals must appear in
+/// order and each `{var}` matches one or more characters other than `/`.
+pub(crate) fn uri_template_matches(template: &str, uri: &str) -> bool {
+    // Split into alternating literal / variable parts.
+    let mut parts: Vec<(bool, &str)> = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        if open > 0 {
+            parts.push((false, &rest[..open]));
+        }
+        parts.push((true, &rest[open + 1..open + close]));
+        rest = &rest[open + close + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push((false, rest));
+    }
+    match_parts(&parts, uri)
+}
+
+fn match_parts(parts: &[(bool, &str)], input: &str) -> bool {
+    match parts.split_first() {
+        None => input.is_empty(),
+        Some(((false, lit), tail)) => input
+            .strip_prefix(lit)
+            .is_some_and(|rest| match_parts(tail, rest)),
+        Some(((true, _), tail)) => {
+            let max = input.find('/').unwrap_or(input.len());
+            input
+                .char_indices()
+                .map(|(i, c)| i + c.len_utf8())
+                .any(|end| end <= max && match_parts(tail, &input[end..]))
+        }
+    }
 }
 
 fn permits_scopes(required: Option<&Vec<String>>, ctx: &McpAuthContext) -> bool {
@@ -2076,6 +2127,67 @@ mod tests {
             .unwrap();
         let subject = ctx.subject.unwrap();
         assert!(!subject.contains("supersec"), "subject leaked: {subject}");
+    }
+
+    #[test]
+    fn uri_template_matcher() {
+        assert!(uri_template_matches(
+            "crm://contacts/{id}",
+            "crm://contacts/123"
+        ));
+        assert!(!uri_template_matches(
+            "crm://contacts/{id}",
+            "crm://contacts/"
+        ));
+        assert!(!uri_template_matches(
+            "crm://contacts/{id}",
+            "crm://accounts/1"
+        ));
+        assert!(!uri_template_matches(
+            "crm://contacts/{id}",
+            "crm://contacts/1/notes"
+        ));
+        assert!(uri_template_matches(
+            "crm://contacts/{id}/notes/{n}",
+            "crm://contacts/1/notes/22"
+        ));
+        assert!(!uri_template_matches(
+            "crm://contacts/{id}/notes/{n}",
+            "crm://contacts/1/2/notes/22"
+        ));
+        assert!(uri_template_matches("crm://{kind}-x", "crm://ab-x"));
+    }
+
+    #[test]
+    fn template_scope_applies_to_concrete_uris() {
+        let config = McpAuthConfig::api_token(ApiTokenAuth::new())
+            .require_resource_scopes("crm://contacts/{id}", ["crm:read"])
+            .require_resource_scopes("crm://contacts/vip", ["crm:vip"]);
+        let ctx = |s: &str| McpAuthContext {
+            scopes: vec![s.into()],
+            ..Default::default()
+        };
+        assert!(
+            config
+                .authorize_resource(&ctx("other"), "crm://contacts/1")
+                .is_err()
+        );
+        assert!(
+            config
+                .authorize_resource(&ctx("crm:read"), "crm://contacts/1")
+                .is_ok()
+        );
+        assert!(
+            config
+                .authorize_resource(&ctx("other"), "crm://accounts/1")
+                .is_ok()
+        );
+        // Both the template and the exact requirement must pass.
+        assert!(
+            config
+                .authorize_resource(&ctx("crm:read"), "crm://contacts/vip")
+                .is_err()
+        );
     }
 
     #[test]
