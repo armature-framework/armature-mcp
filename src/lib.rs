@@ -189,7 +189,7 @@
 //!
 //! - **Notifications**: a request without an `id` is a JSON-RPC notification.
 //!   Per JSON-RPC 2.0 §4.1 the server never replies to one: the method is
-//!   dispatched for its side effects and `POST /mcp` answers `204 No Content`
+//!   dispatched for its side effects and `POST /mcp` answers `202 Accepted`
 //!   with an empty body.
 //! - **Batching**: JSON-RPC batches (a top-level JSON array) are **not**
 //!   supported. Such a payload is rejected with `-32600 Invalid Request`.

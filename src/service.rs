@@ -413,7 +413,7 @@ impl McpService {
     /// to one, so the method is still dispatched for its side effects but
     /// neither its result nor any error it produced is sent back. Callers
     /// must emit an empty response body in that case (the HTTP controller
-    /// answers `204 No Content`).
+    /// answers `202 Accepted`).
     ///
     /// An authentication failure is reported as a JSON-RPC error here; use
     /// [`Self::handle_request_checked`] to receive it as
@@ -459,7 +459,18 @@ impl McpService {
                 | McpError::Forbidden(_)
                 | McpError::InsufficientScope(_)),
             ) => return Err(e),
-            Err(e) => Err(e),
+            // Any other authentication failure is an internal problem: log the
+            // detail, answer generically (never leak endpoint URLs or errors).
+            Err(e) => {
+                tracing::error!(error = %e, "MCP authentication failed internally");
+                if id.is_none() {
+                    return Ok(None);
+                }
+                return Ok(Some(JsonRpcResponse::error(
+                    id,
+                    JsonRpcError::new(-32603, "Authentication service unavailable"),
+                )));
+            }
             Ok(ctx) => {
                 self.dispatch_method(&request.method, request.params, &ctx)
                     .await

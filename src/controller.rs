@@ -74,9 +74,41 @@ impl McpController {
         Ok(())
     }
 
+    /// Refuse only a bad `Host` (`403`). For public documents that
+    /// browser-based clients fetch cross-origin, where an `Origin` check
+    /// would defeat the purpose.
+    fn check_host(&self, req: &HttpRequest) -> Result<(), Error> {
+        if !self.service.config().host_allowed(req.headers.get("host")) {
+            return Err(Error::Forbidden("Host not allowed".to_string()));
+        }
+        Ok(())
+    }
+
     /// Handle POST /mcp - JSON-RPC endpoint
+    ///
+    /// Order: Origin/Host, then the `MCP-Protocol-Version` header (present
+    /// but unsupported → `400`; absent is allowed), then authentication.
     pub async fn handle_request(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
         self.check_origin_and_host(&req)?;
+        if let Some(version) = req.headers.get("mcp-protocol-version")
+            && !crate::service::SUPPORTED_PROTOCOL_VERSIONS.contains(&version.trim())
+        {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": format!(
+                        "Unsupported MCP-Protocol-Version '{}'; supported versions: {}",
+                        version,
+                        crate::service::SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                    ),
+                },
+            });
+            return Ok(HttpResponse::new(400)
+                .with_header("Content-Type".to_string(), "application/json".to_string())
+                .with_body(body.to_string().into_bytes()));
+        }
 
         // The MCP auth chain is HashMap-typed throughout; convert the request's
         // HeaderMap to a HashMap at this boundary.
@@ -100,24 +132,24 @@ impl McpController {
             Ok(Some(response_json)) => Ok(HttpResponse::ok()
                 .with_header("Content-Type".to_string(), "application/json".to_string())
                 .with_body(response_json.into_bytes())),
-            // JSON-RPC 2.0 §4.1: a notification gets no reply at all, so
-            // there is no body to send back.
-            Ok(None) => Ok(HttpResponse::no_content()),
-            Err(e) => match self.auth_failure_response(&e, &headers) {
-                Some(resp) => Ok(resp),
-                // Not a credential problem: a JSON-RPC error, HTTP 200.
-                None => {
-                    tracing::error!(error = %e, "MCP request failed");
-                    let body = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": {"code": e.to_error_code(), "message": e.to_string()},
-                    });
-                    Ok(HttpResponse::ok()
-                        .with_header("Content-Type".to_string(), "application/json".to_string())
-                        .with_body(body.to_string().into_bytes()))
-                }
-            },
+            // JSON-RPC 2.0 §4.1 forbids replying to a notification, and MCP
+            // Streamable HTTP says an accepted notification-only POST is
+            // `202 Accepted` with no body.
+            Ok(None) => Ok(HttpResponse::new(202)),
+            // Only credential failures (401/403) reach here: the service turns
+            // every other authentication error into a generic JSON-RPC error
+            // (detail logged, never sent), so there is one flow.
+            Err(e) => Ok(self.auth_failure_response(&e, &headers).unwrap_or_else(|| {
+                tracing::error!(error = %e, "MCP request failed");
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32603, "message": "Authentication service unavailable"},
+                });
+                HttpResponse::ok()
+                    .with_header("Content-Type".to_string(), "application/json".to_string())
+                    .with_body(body.to_string().into_bytes())
+            })),
         }
     }
 
@@ -239,12 +271,14 @@ impl McpController {
     /// Handle GET /.well-known/oauth-protected-resource[/mcp] — RFC 9728
     /// protected-resource metadata. Unauthenticated by design (clients read it
     /// to learn how to authenticate) but still subject to the Origin/Host
-    /// check. `404` when no metadata is configured.
+    /// check (the Origin check is skipped: it is a public document that
+    /// browser-based clients fetch cross-origin, so the response carries
+    /// `Access-Control-Allow-Origin: *`). `404` when no metadata is configured.
     pub async fn handle_protected_resource_metadata(
         &self,
         req: HttpRequest,
     ) -> Result<HttpResponse, Error> {
-        self.check_origin_and_host(&req)?;
+        self.check_host(&req)?;
         let Some(meta) = self.service.config().resource_metadata() else {
             return Ok(HttpResponse::not_found());
         };
@@ -252,6 +286,7 @@ impl McpController {
         Ok(HttpResponse::ok()
             .with_header("Content-Type".to_string(), "application/json".to_string())
             .with_header("Cache-Control".to_string(), "max-age=3600".to_string())
+            .with_header("Access-Control-Allow-Origin".to_string(), "*".to_string())
             .with_body(body))
     }
 
@@ -573,9 +608,10 @@ mod tests {
     }
 
     /// JSON-RPC 2.0 §4.1: a notification (no `id`) gets no reply. Over HTTP
-    /// that means an empty 204, not a `-32601` JSON body.
+    /// that means an empty `202 Accepted` (MCP Streamable HTTP), not a
+    /// `-32601` JSON body.
     #[tokio::test]
-    async fn post_notification_returns_204_with_no_body() {
+    async fn post_notification_returns_202_with_no_body() {
         let controller = McpController::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
 
         let resp = controller
@@ -585,7 +621,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(resp.status, 204);
+        assert_eq!(resp.status, 202);
         assert!(resp.body.is_empty(), "a notification must get no body");
     }
 
@@ -929,7 +965,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notification_without_token_is_401_not_204() {
+    async fn notification_without_token_is_401_not_202() {
         let controller = McpController::with_config(token_config());
         let resp = controller
             .handle_request(post_request(
@@ -974,6 +1010,164 @@ mod tests {
         let resp = controller.handle_request(post_request(INIT)).await.unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(body_json(&resp)["error"]["code"], -32603);
+    }
+
+    #[tokio::test]
+    async fn authenticator_internal_error_detail_is_not_leaked_on_post() {
+        let controller = McpController::with_config(McpConfig::new(
+            McpAuthConfig::custom(Arc::new(BrokenAuth)).allow_init_unauthenticated(false),
+        ));
+        let resp = controller.handle_request(post_request(INIT)).await.unwrap();
+        assert_eq!(resp.status, 200);
+        let body = body_json(&resp);
+        assert_eq!(body["error"]["code"], -32603);
+        assert_eq!(
+            body["error"]["message"],
+            "Authentication service unavailable"
+        );
+        assert_eq!(body["id"], 1);
+        assert!(!String::from_utf8_lossy(&resp.body).contains("db down"));
+    }
+
+    /// One-shot-per-connection stub answering every request with `status`.
+    async fn stub_endpoint(status: u16) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn oauth_post(auth: crate::auth::OAuth2Auth) -> (McpController, HttpRequest) {
+        let controller = McpController::with_config(McpConfig::new(
+            McpAuthConfig::oauth2(auth).allow_init_unauthenticated(false),
+        ));
+        let mut req = post_request(INIT);
+        req.headers
+            .insert("Authorization", "Bearer some-token".to_string());
+        (controller, req)
+    }
+
+    #[tokio::test]
+    async fn oauth2_endpoint_outages_answer_200_jsonrpc_not_401() {
+        let userinfo = stub_endpoint(503).await;
+        let introspection = stub_endpoint(503).await;
+        let auths = [
+            crate::auth::OAuth2Auth::new().with_user_info(userinfo.clone()),
+            crate::auth::OAuth2Auth::new().with_introspection(
+                introspection.clone(),
+                "id",
+                "secret",
+            ),
+        ];
+        for (auth, url) in auths.into_iter().zip([userinfo, introspection]) {
+            let (controller, req) = oauth_post(auth);
+            let resp = controller.handle_request(req).await.unwrap();
+            assert_eq!(resp.status, 200);
+            assert!(!resp.headers.contains_key("WWW-Authenticate"));
+            let text = String::from_utf8_lossy(&resp.body).to_string();
+            assert!(body_json(&resp)["error"].is_object());
+            assert!(!text.contains(&url), "endpoint URL leaked: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth2_userinfo_401_answers_http_401() {
+        let (controller, req) =
+            oauth_post(crate::auth::OAuth2Auth::new().with_user_info(stub_endpoint(401).await));
+        let resp = controller.handle_request(req).await.unwrap();
+        assert_eq!(resp.status, 401);
+    }
+
+    #[tokio::test]
+    async fn unsupported_protocol_version_header_is_400() {
+        let controller = McpController::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
+        let mut bad = post_request(INIT);
+        bad.headers
+            .insert("MCP-Protocol-Version", "1999-01-01".to_string());
+        let resp = controller.handle_request(bad).await.unwrap();
+        assert_eq!(resp.status, 400);
+        let body = body_json(&resp);
+        assert_eq!(body["error"]["code"], -32600);
+        let message = body["error"]["message"].as_str().unwrap();
+        for v in crate::service::SUPPORTED_PROTOCOL_VERSIONS {
+            assert!(message.contains(v), "{message}");
+        }
+
+        for version in crate::service::SUPPORTED_PROTOCOL_VERSIONS {
+            let mut ok = post_request(INIT);
+            ok.headers
+                .insert("MCP-Protocol-Version", version.to_string());
+            assert_eq!(controller.handle_request(ok).await.unwrap().status, 200);
+        }
+        let absent = controller.handle_request(post_request(INIT)).await.unwrap();
+        assert_eq!(absent.status, 200);
+    }
+
+    #[tokio::test]
+    async fn protocol_version_is_checked_after_origin_and_before_auth() {
+        let controller = McpController::with_config(token_config());
+        let mut req = post_request(INIT);
+        req.headers
+            .insert("MCP-Protocol-Version", "1999-01-01".to_string());
+        // No token, yet 400 (not 401): the version check precedes auth.
+        assert_eq!(controller.handle_request(req).await.unwrap().status, 400);
+
+        let mut req = post_request(INIT);
+        req.headers
+            .insert("MCP-Protocol-Version", "1999-01-01".to_string());
+        req.headers
+            .insert("Origin", "https://evil.example".to_string());
+        assert_eq!(
+            controller
+                .handle_request(req)
+                .await
+                .unwrap_err()
+                .status_code(),
+            403
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_is_readable_cross_origin_but_host_checked() {
+        let controller = McpController::with_config(meta_config());
+        let mut cross = get_request("/.well-known/oauth-protected-resource/mcp");
+        cross
+            .headers
+            .insert("Origin", "https://inspector.example".to_string());
+        let resp = controller
+            .handle_protected_resource_metadata(cross)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.headers
+                .get("Access-Control-Allow-Origin")
+                .map(String::as_str),
+            Some("*")
+        );
+
+        let mut rebound = get_request("/.well-known/oauth-protected-resource/mcp");
+        rebound
+            .headers
+            .insert("Host", "attacker.example".to_string());
+        let err = controller
+            .handle_protected_resource_metadata(rebound)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), 403);
     }
 
     #[tokio::test]
