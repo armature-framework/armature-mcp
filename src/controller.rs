@@ -940,7 +940,8 @@ mod tests {
         assert!(www_authenticate(&resp).contains(r#"error="insufficient_scope""#));
     }
 
-    /// Per-tool authorization stays a JSON-RPC -32003 with HTTP 200.
+    /// With `AnyOf`, the 403 challenge lists only the scopes of the
+    /// alternatives that actually rejected the token.
     #[tokio::test]
     async fn any_of_403_names_only_the_failing_alternatives_scopes() {
         use crate::auth::{JwtAuth, McpAuthMethod};
@@ -972,6 +973,7 @@ mod tests {
         );
     }
 
+    /// Per-tool authorization stays a JSON-RPC -32003 with HTTP 200.
     #[tokio::test]
     async fn per_tool_scope_denial_stays_jsonrpc_200() {
         let controller = McpController::with_config(McpConfig::new(

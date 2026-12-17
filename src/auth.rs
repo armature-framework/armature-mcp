@@ -2323,7 +2323,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_headers_and_required_scopes_follow_the_method() {
+    fn credential_headers_follow_the_method() {
         let m = McpAuthMethod::AnyOf(vec![
             McpAuthMethod::ApiToken(
                 ApiTokenAuth::new()
