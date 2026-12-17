@@ -799,11 +799,12 @@ fn insufficient_scope(required: &[String]) -> McpError {
 }
 
 /// Whether `uri` starts with the literal prefix of `template` (the text before
-/// its first `{`). The scheme (through `://`, or `:` without `//`) compares
-/// case-insensitively and the remainder case-sensitively (with no scheme the
-/// whole prefix is case-sensitive); the match is a plain string prefix, not
-/// segment-bounded; an empty prefix
-/// matches every URI.
+/// its first `{`).
+///
+/// The match is a plain string prefix, not segment-bounded. The scheme
+/// (through `://`, or `:` without `//`) compares case-insensitively and the
+/// remainder case-sensitively; with no scheme the whole prefix is
+/// case-sensitive. An empty prefix matches every URI.
 fn template_prefix_applies(template: &str, uri: &str) -> bool {
     let prefix = template.split('{').next().unwrap_or("");
     if prefix.is_empty() {
