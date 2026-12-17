@@ -166,7 +166,7 @@ pub use error::{McpError, Result};
 pub use metadata::ProtectedResourceMetadata;
 pub use prompt::{McpPromptEntry, McpPromptProvider, McpPromptRegistry, PromptHandlerFnPtr};
 pub use resource::{McpResourceEntry, McpResourceProvider, McpResourceRegistry};
-pub use service::{MCP_PROTOCOL_VERSION, McpConfig, McpService};
+pub use service::{MCP_PROTOCOL_VERSION, McpConfig, McpService, SUPPORTED_PROTOCOL_VERSIONS};
 pub use tool::{McpToolEntry, McpToolProvider, McpToolRegistry, ToolHandlerFn, ToolHandlerFnPtr};
 pub use types::*;
 

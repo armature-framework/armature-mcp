@@ -34,8 +34,11 @@ fn parse_body(body: &[u8]) -> std::result::Result<JsonRpcRequest, Box<JsonRpcRes
     })
 }
 
-/// MCP protocol version
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Newest MCP protocol version this server speaks.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Every MCP protocol version this server can negotiate, newest first.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Maximum number of items returned per page by the `tools/list`,
 /// `resources/list` and `prompts/list` handlers.
@@ -575,7 +578,7 @@ impl McpService {
     }
 
     /// Handle initialize request
-    fn handle_initialize(&self, _params: Option<Value>) -> Result<Value> {
+    fn handle_initialize(&self, params: Option<Value>) -> Result<Value> {
         let mut capabilities = ServerCapabilities::default();
 
         if self.config.enable_tools {
@@ -597,8 +600,18 @@ impl McpService {
             });
         }
 
+        // Echo the client's version when supported; otherwise offer our newest
+        // and let the client decide whether to continue.
+        let protocol_version = params
+            .as_ref()
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+            .unwrap_or(MCP_PROTOCOL_VERSION)
+            .to_string();
+
         let result = InitializeResult {
-            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+            protocol_version,
             capabilities,
             server_info: ServerInfo {
                 name: self.config.server_name.clone(),
@@ -1085,6 +1098,37 @@ mod tests {
 
         let result: InitializeResult = serde_json::from_value(response.result.unwrap()).unwrap();
         assert_eq!(result.protocol_version, MCP_PROTOCOL_VERSION);
+    }
+
+    async fn initialize_version(params: Option<serde_json::Value>) -> String {
+        let service = test_service();
+        let mut request = JsonRpcRequest::new("initialize");
+        request.params = params;
+        let response = expect_response(service.handle_request(request, &empty_headers()).await);
+        let result: InitializeResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        result.protocol_version
+    }
+
+    #[tokio::test]
+    async fn initialize_echoes_supported_client_version() {
+        let v =
+            initialize_version(Some(serde_json::json!({"protocolVersion": "2025-03-26"}))).await;
+        assert_eq!(v, "2025-03-26");
+    }
+
+    #[tokio::test]
+    async fn initialize_unknown_version_gets_latest() {
+        let v =
+            initialize_version(Some(serde_json::json!({"protocolVersion": "2099-01-01"}))).await;
+        assert_eq!(v, "2025-06-18");
+        assert_eq!(MCP_PROTOCOL_VERSION, "2025-06-18");
+    }
+
+    #[tokio::test]
+    async fn initialize_without_version_gets_latest() {
+        assert_eq!(initialize_version(None).await, "2025-06-18");
+        let v = initialize_version(Some(serde_json::json!({"protocolVersion": 5}))).await;
+        assert_eq!(v, "2025-06-18");
     }
 
     #[tokio::test]

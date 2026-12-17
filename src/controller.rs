@@ -9,6 +9,18 @@ use crate::service::{McpConfig, McpService};
 use armature_core::{Error, HttpRequest, HttpResponse};
 use std::sync::Arc;
 
+/// Whether the request's `Accept` header lists `text/event-stream`
+/// (case-insensitive media-type match inside a comma-separated list).
+fn accepts_event_stream(req: &HttpRequest) -> bool {
+    req.headers.get("accept").is_some_and(|accept| {
+        accept.split(',').any(|part| {
+            part.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+    })
+}
+
 /// MCP Controller that provides the `/mcp` HTTP endpoint
 ///
 /// This controller handles JSON-RPC 2.0 requests for the Model Context Protocol,
@@ -234,7 +246,16 @@ impl McpController {
     }
 
     /// Handle GET /mcp - Returns server info and capabilities
+    ///
+    /// A `GET` that asks for `text/event-stream` is the Streamable HTTP
+    /// transport's probe for a server-initiated stream. This server offers
+    /// none, so it answers `405` with `Allow: POST` — after the Origin/Host
+    /// check, but without requiring authentication.
     pub async fn handle_info(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
+        self.check_origin_and_host(&req)?;
+        if accepts_event_stream(&req) {
+            return Ok(HttpResponse::new(405).with_header("Allow".to_string(), "POST".to_string()));
+        }
         let auth = match self.authenticate_get(&req, "mcp/info").await? {
             GetAuth::Authorized(auth) => auth,
             GetAuth::Rejected(denied) => {
@@ -623,6 +644,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_json(&resp)["tools_count"].as_u64(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn get_mcp_with_event_stream_accept_is_405() {
+        use crate::auth::ApiTokenAuth;
+        // Auth is required, yet the probe is answered 405 without credentials.
+        let controller = McpController::with_config(McpConfig::new(McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token("t"),
+        )));
+        for accept in [
+            "text/event-stream",
+            "application/json, TEXT/Event-Stream;q=0.9",
+        ] {
+            let mut req = get_request("/mcp");
+            req.headers.insert("Accept", accept.to_string());
+            let resp = controller.handle_info(req).await.unwrap();
+            assert_eq!(resp.status, 405, "accept: {accept}");
+            assert_eq!(resp.headers.get("Allow").map(String::as_str), Some("POST"));
+            assert!(resp.body.is_empty());
+        }
+
+        // Origin check still runs first.
+        let mut req = get_request("/mcp");
+        req.headers
+            .insert("Accept", "text/event-stream".to_string());
+        req.headers
+            .insert("Origin", "https://evil.example".to_string());
+        assert_eq!(
+            controller.handle_info(req).await.unwrap_err().status_code(),
+            403
+        );
+
+        // Other Accept values keep the JSON info response.
+        let open = McpController::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
+        let mut req = get_request("/mcp");
+        req.headers.insert("Accept", "application/json".to_string());
+        assert_eq!(open.handle_info(req).await.unwrap().status, 200);
     }
 
     #[tokio::test]
