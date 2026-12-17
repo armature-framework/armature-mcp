@@ -182,7 +182,7 @@ pub mod prelude {
     pub use crate::tool::{McpToolEntry, McpToolProvider, McpToolRegistry};
     pub use crate::types::{
         ContentItem, PromptDefinition, PromptGetResult, PromptMessage, ResourceContent,
-        ResourceDefinition, ToolCallResult, ToolDefinition,
+        ResourceDefinition, ToolAnnotations, ToolCallResult, ToolDefinition,
     };
     pub use crate::{register_mcp_prompt, register_mcp_resource, register_mcp_tool};
 }

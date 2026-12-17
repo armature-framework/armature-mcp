@@ -1262,6 +1262,8 @@ mod tests {
                 name: "echo".to_string(),
                 description: Some("Echoes back the input".to_string()),
                 input_schema: serde_json::json!({"type": "object"}),
+                title: None,
+                annotations: None,
             }]
         }
 
@@ -1379,6 +1381,8 @@ mod tests {
                 name: self.name.to_string(),
                 description: Some(self.reply.to_string()),
                 input_schema: serde_json::json!({"type": "object"}),
+                title: None,
+                annotations: None,
             }]
         }
 
@@ -1659,6 +1663,8 @@ mod tests {
                 name: "whoami".to_string(),
                 description: None,
                 input_schema: serde_json::json!({"type": "object"}),
+                title: None,
+                annotations: None,
             }]
         }
 
@@ -1853,6 +1859,8 @@ mod tests {
                     name: n.clone(),
                     description: None,
                     input_schema: serde_json::json!({"type": "object"}),
+                    title: None,
+                    annotations: None,
                 })
                 .collect()
         }

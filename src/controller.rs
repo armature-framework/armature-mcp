@@ -446,6 +446,8 @@ mod tests {
                 name: "dyn_tool".to_string(),
                 description: Some("registered dynamically".to_string()),
                 input_schema: serde_json::json!({"type": "object"}),
+                title: None,
+                annotations: None,
             }]
         }
 

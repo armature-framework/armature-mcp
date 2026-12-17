@@ -97,6 +97,8 @@ impl McpToolEntry {
             name: self.name.to_string(),
             description: self.description.map(|s| s.to_string()),
             input_schema: schema,
+            title: None,
+            annotations: None,
         }
     }
 
