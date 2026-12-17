@@ -9,6 +9,8 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
 ### Breaking
 
 - Provider traits gain a caller argument: `McpToolProvider::call_tool`, `McpResourceProvider::read_resource` and `McpPromptProvider::get_prompt` now take `auth: &McpAuthContext` (after `&self`).
