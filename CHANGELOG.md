@@ -9,6 +9,10 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `McpController::from_service` and `impl From<McpService> for McpController`: mount an `McpService` with runtime tool, resource and prompt providers over HTTP (previously `with_config` always built a private service).
+
 ## [0.8.0] - 2026-12-17
 
 ### Breaking
