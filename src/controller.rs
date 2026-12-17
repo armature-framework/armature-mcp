@@ -210,6 +210,16 @@ impl McpController {
         jsonrpc_method: &str,
     ) -> Result<GetAuth, Error> {
         self.check_origin_and_host(req)?;
+        self.authenticate_get_checked(req, jsonrpc_method).await
+    }
+
+    /// [`Self::authenticate_get`] for callers that have already run
+    /// [`Self::check_origin_and_host`] on `req` (so it is not repeated).
+    async fn authenticate_get_checked(
+        &self,
+        req: &HttpRequest,
+        jsonrpc_method: &str,
+    ) -> Result<GetAuth, Error> {
         let headers: std::collections::HashMap<String, String> = req.headers.clone().into();
         match self.service.authenticate(&headers, jsonrpc_method).await {
             Ok(ctx) => Ok(GetAuth::Authorized(ctx)),
@@ -256,7 +266,7 @@ impl McpController {
         if accepts_event_stream(&req) {
             return Ok(HttpResponse::new(405).with_header("Allow".to_string(), "POST".to_string()));
         }
-        let auth = match self.authenticate_get(&req, "mcp/info").await? {
+        let auth = match self.authenticate_get_checked(&req, "mcp/info").await? {
             GetAuth::Authorized(auth) => auth,
             GetAuth::Rejected(denied) => {
                 return Ok(denied);
@@ -681,6 +691,16 @@ mod tests {
         let mut req = get_request("/mcp");
         req.headers.insert("Accept", "application/json".to_string());
         assert_eq!(open.handle_info(req).await.unwrap().status, 200);
+    }
+
+    #[tokio::test]
+    async fn handle_info_reports_the_current_protocol_version() {
+        let open = McpController::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
+        let resp = open.handle_info(get_request("/mcp")).await.unwrap();
+        assert_eq!(
+            body_json(&resp).get("protocol").and_then(|p| p.as_str()),
+            Some(crate::service::MCP_PROTOCOL_VERSION)
+        );
     }
 
     #[tokio::test]
