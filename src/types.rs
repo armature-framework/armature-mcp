@@ -175,6 +175,106 @@ pub struct ToolDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub input_schema: Value,
+    /// Human-readable display title (MCP `title`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Behavioural hints for clients (e.g. to show confirmation UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolAnnotations>,
+}
+
+impl ToolDefinition {
+    /// Create a tool definition with no title or annotations.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: Option<impl Into<String>>,
+        input_schema: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.map(Into::into),
+            input_schema,
+            title: None,
+            annotations: None,
+        }
+    }
+
+    /// Set the top-level display title.
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Set the tool annotations.
+    #[must_use]
+    pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
+        self.annotations = Some(annotations);
+        self
+    }
+}
+
+/// MCP tool annotations: optional hints about tool behaviour.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    /// Human-readable title for the tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// If `true`, the tool does not modify its environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    /// If `true`, the tool may perform destructive updates (meaningful only
+    /// when `read_only_hint` is not `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    /// If `true`, repeating the call with the same arguments has no
+    /// additional effect (meaningful only when `read_only_hint` is not `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    /// If `true`, the tool may interact with an open world of external
+    /// entities (e.g. the web) rather than a closed domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+impl ToolAnnotations {
+    /// A tool that does not modify its environment (`readOnlyHint: true`).
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            read_only_hint: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// A tool that may perform destructive updates (`readOnlyHint: false`,
+    /// `destructiveHint: true`).
+    #[must_use]
+    pub fn destructive() -> Self {
+        Self {
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// Set `idempotentHint`: whether repeated identical calls have no
+    /// additional effect.
+    #[must_use]
+    pub fn idempotent(mut self, value: bool) -> Self {
+        self.idempotent_hint = Some(value);
+        self
+    }
+
+    /// Set `openWorldHint`: whether the tool interacts with external
+    /// entities outside a closed domain.
+    #[must_use]
+    pub fn open_world(mut self, value: bool) -> Self {
+        self.open_world_hint = Some(value);
+        self
+    }
 }
 
 /// Tools list result
@@ -370,6 +470,36 @@ pub struct ResourcesListResult {
     pub next_cursor: Option<String>,
 }
 
+/// MCP resource template (RFC 6570 URI template for parameterized resources)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceTemplateDefinition {
+    /// URI template, e.g. `crm://contacts/{id}`.
+    pub uri_template: String,
+    /// Programmatic name of the template.
+    pub name: String,
+    /// Human-readable display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What the template represents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// MIME type of resources matching the template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// `resources/templates/list` result
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceTemplatesListResult {
+    /// The templates on this page.
+    pub resource_templates: Vec<ResourceTemplateDefinition>,
+    /// Opaque cursor for the next page, absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 /// Resource read parameters
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceReadParams {
@@ -433,4 +563,56 @@ pub struct ResourceReadResult {
 pub struct ListParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_definition_serializes_annotations_camel_case() {
+        let def = ToolDefinition::new("x", Some("d"), json!({"type":"object"}))
+            .with_title("X")
+            .with_annotations(ToolAnnotations::destructive());
+        let v = serde_json::to_value(&def).unwrap();
+        assert_eq!(v["title"], "X");
+        assert_eq!(
+            v["annotations"],
+            json!({"readOnlyHint": false, "destructiveHint": true})
+        );
+        assert!(!serde_json::to_string(&def).unwrap().contains("null"));
+    }
+
+    #[test]
+    fn annotation_builders_set_hints() {
+        let a = ToolAnnotations::read_only()
+            .idempotent(true)
+            .open_world(false);
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(
+            v,
+            json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false})
+        );
+        let t = ToolAnnotations {
+            title: Some("T".into()),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(&t).unwrap(), json!({"title": "T"}));
+    }
+
+    #[test]
+    fn plain_tool_definition_omits_title_and_annotations() {
+        let def = ToolDefinition::new("x", None::<&str>, json!({}));
+        let v = serde_json::to_value(&def).unwrap();
+        assert!(v.get("title").is_none() && v.get("annotations").is_none());
+    }
+
+    #[test]
+    fn legacy_tool_json_without_title_or_annotations_deserializes() {
+        let def: ToolDefinition =
+            serde_json::from_value(json!({"name": "x", "inputSchema": {}})).unwrap();
+        assert!(def.title.is_none());
+        assert!(def.annotations.is_none());
+    }
 }

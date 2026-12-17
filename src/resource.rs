@@ -3,8 +3,9 @@
 //! Resources are data that can be exposed to language models through the MCP protocol.
 //! They are identified by URIs and can contain text or binary content.
 
+use crate::auth::McpAuthContext;
 use crate::error::{McpError, Result};
-use crate::types::{ResourceContent, ResourceDefinition};
+use crate::types::{ResourceContent, ResourceDefinition, ResourceTemplateDefinition};
 use async_trait::async_trait;
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -75,8 +76,16 @@ pub trait McpResourceProvider: Send + Sync {
     /// Get resource definitions provided by this type
     fn resources(&self) -> Vec<ResourceDefinition>;
 
-    /// Read a resource by URI
-    async fn read_resource(&self, uri: &str) -> Result<ResourceContent>;
+    /// Parameterized resources (URI templates such as `crm://contacts/{id}`)
+    /// this type serves. Reads of matching URIs reach
+    /// [`read_resource`](Self::read_resource); the provider does its own
+    /// matching. Defaults to none.
+    fn resource_templates(&self) -> Vec<ResourceTemplateDefinition> {
+        Vec::new()
+    }
+
+    /// Read a resource by URI on behalf of the authenticated caller `auth`.
+    async fn read_resource(&self, auth: &McpAuthContext, uri: &str) -> Result<ResourceContent>;
 }
 
 /// Registry for MCP resources collected at compile time

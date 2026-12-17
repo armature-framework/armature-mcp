@@ -4,6 +4,7 @@
 
 use crate::auth::{McpAuthConfig, McpAuthContext, authenticate};
 use crate::error::{McpError, Result};
+use crate::metadata::ProtectedResourceMetadata;
 use crate::prompt::{McpPromptProvider, McpPromptRegistry};
 use crate::resource::{McpResourceProvider, McpResourceRegistry};
 use crate::tool::{McpToolProvider, McpToolRegistry};
@@ -12,8 +13,32 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-/// MCP protocol version
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Parse a request body into a [`JsonRpcRequest`], or the JSON-RPC error
+/// response to send instead (batch / malformed).
+pub(crate) fn parse_body(body: &[u8]) -> std::result::Result<JsonRpcRequest, Box<JsonRpcResponse>> {
+    // A top-level JSON array is a JSON-RPC batch. Batching is not
+    // supported (documented at the crate root). The payload is
+    // well-formed JSON, so `-32600 Invalid Request` is the honest code
+    // here — `-32700 Parse error` would misreport it.
+    if body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'[') {
+        return Err(Box::new(JsonRpcResponse::error(
+            None,
+            JsonRpcError::invalid_request("Batch requests are not supported"),
+        )));
+    }
+    serde_json::from_slice::<JsonRpcRequest>(body).map_err(|e| {
+        Box::new(JsonRpcResponse::error(
+            None,
+            JsonRpcError::parse_error(e.to_string()),
+        ))
+    })
+}
+
+/// Newest MCP protocol version this server speaks.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Every MCP protocol version this server can negotiate, newest first.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Maximum number of items returned per page by the `tools/list`,
 /// `resources/list` and `prompts/list` handlers.
@@ -75,6 +100,10 @@ pub struct McpConfig {
     pub allowed_origins: Vec<String>,
     /// Host names accepted in the `Host` header (`None` = any host).
     pub allowed_hosts: Option<Vec<String>>,
+    /// RFC 9728 protected-resource metadata. When set it is served at
+    /// `/.well-known/oauth-protected-resource` and advertised in the
+    /// `WWW-Authenticate` header of `401` responses.
+    pub resource_metadata: Option<ProtectedResourceMetadata>,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -88,6 +117,7 @@ impl std::fmt::Debug for McpConfig {
             .field("auth", &self.auth)
             .field("allowed_origins", &self.allowed_origins)
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("resource_metadata", &self.resource_metadata)
             .finish()
     }
 }
@@ -109,6 +139,7 @@ impl McpConfig {
                     .map(|h| h.to_string())
                     .collect(),
             ),
+            resource_metadata: None,
         }
     }
 
@@ -138,6 +169,27 @@ impl McpConfig {
     pub fn with_auth(mut self, auth: McpAuthConfig) -> Self {
         self.auth = auth;
         self
+    }
+
+    /// Advertise OAuth protected-resource metadata (RFC 9728): served
+    /// unauthenticated at `/.well-known/oauth-protected-resource` and linked
+    /// from the `WWW-Authenticate` header of `401` responses.
+    pub fn with_resource_metadata(mut self, meta: ProtectedResourceMetadata) -> Self {
+        self.resource_metadata = Some(meta);
+        self
+    }
+
+    /// The configured protected-resource metadata, if any.
+    pub fn resource_metadata(&self) -> Option<&ProtectedResourceMetadata> {
+        self.resource_metadata.as_ref()
+    }
+
+    /// URL of the protected-resource metadata document:
+    /// `{origin}/.well-known/oauth-protected-resource{path}`.
+    pub fn resource_metadata_url(&self) -> Option<String> {
+        self.resource_metadata
+            .as_ref()
+            .map(ProtectedResourceMetadata::well_known_url)
     }
 
     /// Browser origins (`scheme://host[:port]`, exact match) allowed to call
@@ -261,6 +313,8 @@ pub struct McpService {
     /// Lazily-computed, merged & sorted cache of resource definitions
     /// (registry and providers together, registry-precedence deduped by uri).
     merged_resources_cache: OnceLock<Vec<ResourceDefinition>>,
+    /// Lazily-computed, merged & sorted cache of resource templates
+    merged_templates_cache: OnceLock<Vec<ResourceTemplateDefinition>>,
 }
 
 /// Try a sequence of provider calls (each an expression awaiting a provider,
@@ -320,6 +374,7 @@ impl McpService {
             prompt_providers: Vec::new(),
             merged_tools_cache: OnceLock::new(),
             merged_resources_cache: OnceLock::new(),
+            merged_templates_cache: OnceLock::new(),
             merged_prompts_cache: OnceLock::new(),
         }
     }
@@ -358,28 +413,89 @@ impl McpService {
     /// to one, so the method is still dispatched for its side effects but
     /// neither its result nor any error it produced is sent back. Callers
     /// must emit an empty response body in that case (the HTTP controller
-    /// answers `204 No Content`).
+    /// answers `202 Accepted`).
+    ///
+    /// An authentication failure is reported as a JSON-RPC error here; use
+    /// [`Self::handle_request_checked`] to receive it as
+    /// [`McpError::Unauthorized`] instead (e.g. to answer HTTP `401`).
     pub async fn handle_request(
         &self,
         request: JsonRpcRequest,
         headers: &HashMap<String, String>,
     ) -> Option<JsonRpcResponse> {
         let id = request.id.clone();
+        match self.handle_request_checked(request, headers).await {
+            Ok(response) => response,
+            Err(e) => {
+                id.as_ref()?;
+                Some(JsonRpcResponse::error(
+                    id,
+                    JsonRpcError::new(e.to_error_code(), e.to_string()),
+                ))
+            }
+        }
+    }
 
-        let outcome = self
-            .dispatch_method(&request.method, request.params, headers)
-            .await;
+    /// Like [`Self::handle_request`], but returns `Err(McpError::Unauthorized)`
+    /// when authentication fails (or `Err(McpError::InsufficientScope)` /
+    /// `Err(McpError::Forbidden)` when a valid credential lacks a scope the
+    /// authentication step requires; a notification whose authentication
+    /// fails for a non-credential reason also returns an `Err`, since
+    /// nothing was dispatched), before
+    /// anything is dispatched (notifications included). All other errors stay
+    /// JSON-RPC error responses. Per-tool/resource/prompt scope checks are
+    /// *not* part of this: they remain JSON-RPC `-32003` errors.
+    pub async fn handle_request_checked(
+        &self,
+        request: JsonRpcRequest,
+        headers: &HashMap<String, String>,
+    ) -> Result<Option<JsonRpcResponse>> {
+        let id = request.id.clone();
+
+        // Authenticate once, with the method name, before any dispatch.
+        let outcome = match authenticate(&self.config.auth, headers, &request.method).await {
+            // Authentication-step failures (no/invalid credentials, or a valid
+            // credential lacking a required scope) surface to the transport.
+            Err(
+                e @ (McpError::Unauthorized(_)
+                | McpError::Forbidden(_)
+                | McpError::InsufficientScope(_)),
+            ) => return Err(e),
+            // Any other authentication failure is an internal problem: log the
+            // detail, answer generically (never leak endpoint URLs or errors).
+            Err(e) => {
+                tracing::error!(error = %e, "MCP authentication failed internally");
+                if id.is_none() {
+                    // A notification gets no JSON-RPC reply, but nothing was
+                    // dispatched, so the transport must not report it
+                    // accepted: surface the failure (HTTP 503).
+                    return Err(McpError::Internal(
+                        "Authentication service unavailable".to_string(),
+                    ));
+                }
+                return Ok(Some(JsonRpcResponse::error(
+                    id,
+                    JsonRpcError::new(-32603, "Authentication service unavailable"),
+                )));
+            }
+            Ok(ctx) => {
+                self.dispatch_method(&request.method, request.params, &ctx)
+                    .await
+            }
+        };
 
         // Dispatch happens first (side effects still apply), the reply is
         // then suppressed for notifications.
-        id.as_ref()?;
+        if id.is_none() {
+            return Ok(None);
+        }
 
-        Some(match outcome {
+        Ok(Some(match outcome {
             Ok(result) => JsonRpcResponse::success(id, result),
             Err(e) => {
                 JsonRpcResponse::error(id, JsonRpcError::new(e.to_error_code(), e.to_string()))
             }
-        })
+        }))
     }
 
     /// Handle a raw JSON request body with headers, returning the serialized
@@ -387,29 +503,60 @@ impl McpService {
     /// therefore must not be answered.
     ///
     /// Parses directly out of the caller's byte buffer, so an HTTP handler
-    /// need not copy the request body first.
+    /// need not copy the request body first. An authentication failure is
+    /// encoded as a JSON-RPC error body; see [`Self::handle_bytes_checked`]
+    /// to receive it as [`McpError::Unauthorized`].
     pub async fn handle_bytes(
         &self,
         body: &[u8],
         headers: &HashMap<String, String>,
     ) -> Option<String> {
-        // A top-level JSON array is a JSON-RPC batch. Batching is not
-        // supported (documented at the crate root). The payload is
-        // well-formed JSON, so `-32600 Invalid Request` is the honest code
-        // here — `-32700 Parse error` would misreport it.
-        if body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'[') {
-            return Some(encode_response(JsonRpcResponse::error(
-                None,
-                JsonRpcError::invalid_request("Batch requests are not supported"),
-            )));
-        }
-
-        let response = match serde_json::from_slice::<JsonRpcRequest>(body) {
+        // Route through `handle_request` (not the checked variant) so an
+        // authentication failure keeps the request's own `id` and a failing
+        // notification stays unanswered (JSON-RPC 2.0 §4.1).
+        let response = match parse_body(body) {
             Ok(req) => self.handle_request(req, headers).await?,
-            Err(e) => JsonRpcResponse::error(None, JsonRpcError::parse_error(e.to_string())),
+            Err(response) => *response,
+        };
+        Some(encode_response(response))
+    }
+
+    /// Like [`Self::handle_bytes`], but surfaces authentication-step failures
+    /// as errors, **before** any dispatch (notifications included), so the
+    /// transport can answer with an HTTP status:
+    ///
+    /// - `Err(McpError::Unauthorized)` — no or invalid credentials (`401`);
+    /// - `Err(McpError::InsufficientScope)` — a valid credential lacking
+    ///   scopes the authentication step requires (`403`,
+    ///   `insufficient_scope`); a `Custom` authenticator may return
+    ///   `Err(McpError::Forbidden)` for the same effect.
+    ///
+    /// Per-tool/resource/prompt scope denials are not errors here; they stay
+    /// JSON-RPC `-32003` responses.
+    pub async fn handle_bytes_checked(
+        &self,
+        body: &[u8],
+        headers: &HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        self.handle_parsed_checked(parse_body(body), headers).await
+    }
+
+    /// [`Self::handle_bytes_checked`] for a body the transport already ran
+    /// through `parse_body` (so it is not parsed twice).
+    pub(crate) async fn handle_parsed_checked(
+        &self,
+        parsed: std::result::Result<JsonRpcRequest, Box<JsonRpcResponse>>,
+        headers: &HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let response = match parsed {
+            Ok(req) => match self.handle_request_checked(req, headers).await? {
+                Some(response) => response,
+                None => return Ok(None),
+            },
+            Err(response) => *response,
         };
 
-        Some(encode_response(response))
+        Ok(Some(encode_response(response)))
     }
 
     /// Handle a raw JSON request string with headers. See [`Self::handle_bytes`]
@@ -427,20 +574,19 @@ impl McpService {
         &self,
         method: &str,
         params: Option<Value>,
-        headers: &HashMap<String, String>,
+        auth_context: &McpAuthContext,
     ) -> Result<Value> {
-        // Authenticate the request, then authorize the specific tool /
-        // resource / prompt against the resulting context.
-        let auth_context = authenticate(&self.config.auth, headers, method).await?;
-
+        // Authentication already happened; tools / resources / prompts are
+        // authorized against `auth_context` as they are dispatched.
         match method {
             "initialize" => self.handle_initialize(params),
-            "tools/list" => self.handle_tools_list(params),
-            "tools/call" => self.handle_tools_call(params, &auth_context).await,
-            "resources/list" => self.handle_resources_list(params),
-            "resources/read" => self.handle_resources_read(params, &auth_context).await,
-            "prompts/list" => self.handle_prompts_list(params),
-            "prompts/get" => self.handle_prompts_get(params, &auth_context).await,
+            "tools/list" => self.handle_tools_list(params, auth_context),
+            "tools/call" => self.handle_tools_call(params, auth_context).await,
+            "resources/list" => self.handle_resources_list(params, auth_context),
+            "resources/templates/list" => self.handle_templates_list(params, auth_context),
+            "resources/read" => self.handle_resources_read(params, auth_context).await,
+            "prompts/list" => self.handle_prompts_list(params, auth_context),
+            "prompts/get" => self.handle_prompts_get(params, auth_context).await,
             "ping" => Ok(serde_json::json!({})),
             // Handshake/lifecycle notifications every MCP client sends. They
             // carry no `id`, so `handle_request` discards this result; the
@@ -460,7 +606,7 @@ impl McpService {
     }
 
     /// Handle initialize request
-    fn handle_initialize(&self, _params: Option<Value>) -> Result<Value> {
+    fn handle_initialize(&self, params: Option<Value>) -> Result<Value> {
         let mut capabilities = ServerCapabilities::default();
 
         if self.config.enable_tools {
@@ -482,8 +628,18 @@ impl McpService {
             });
         }
 
+        // Echo the client's version when supported; otherwise offer our newest
+        // and let the client decide whether to continue.
+        let protocol_version = params
+            .as_ref()
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+            .unwrap_or(MCP_PROTOCOL_VERSION)
+            .to_string();
+
         let result = InitializeResult {
-            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+            protocol_version,
             capabilities,
             server_info: ServerInfo {
                 name: self.config.server_name.clone(),
@@ -495,20 +651,16 @@ impl McpService {
     }
 
     /// Handle tools/list request
-    fn handle_tools_list(&self, params: Option<Value>) -> Result<Value> {
+    fn handle_tools_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
         let cursor = parse_list_cursor(params)?;
 
-        let (tools, next_cursor) = if self.tool_providers.is_empty() {
-            self.tool_registry
-                .list_tools_page(cursor.as_deref(), LIST_PAGE_SIZE)
-        } else {
-            paginate_by(
-                self.merged_tools(),
-                cursor.as_deref(),
-                LIST_PAGE_SIZE,
-                |t| t.name.as_str(),
-            )
-        };
+        // Filter to what the caller may use *before* paginating, so pages
+        // never contain (or count) hidden entries.
+        let visible = self.visible_tools(auth);
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
+            t.name.as_str()
+        });
+        let tools: Vec<ToolDefinition> = page.into_iter().cloned().collect();
 
         let result = ToolsListResult { tools, next_cursor };
 
@@ -542,40 +694,40 @@ impl McpService {
             })?;
         self.config.auth.authorize_tool(auth, &params.name)?;
 
-        let result = match self
-            .tool_registry
-            .call_tool(&params.name, params.arguments.clone())
-            .await
-        {
-            Err(McpError::ToolNotFound(_)) => {
-                dispatch_with_fallback!(
-                    McpError::ToolNotFound(params.name.clone()),
-                    &self.tool_providers,
-                    |p| p.call_tool(&params.name, params.arguments.clone()),
-                    McpError::ToolNotFound(_)
-                )
-            }
-            other => other,
-        }?;
+        let result = auth
+            .scope(async {
+                match self
+                    .tool_registry
+                    .call_tool(&params.name, params.arguments.clone())
+                    .await
+                {
+                    Err(McpError::ToolNotFound(_)) => {
+                        dispatch_with_fallback!(
+                            McpError::ToolNotFound(params.name.clone()),
+                            &self.tool_providers,
+                            |p| p.call_tool(auth, &params.name, params.arguments.clone()),
+                            McpError::ToolNotFound(_)
+                        )
+                    }
+                    other => other,
+                }
+            })
+            .await?;
 
         serde_json::to_value(result).map_err(McpError::from)
     }
 
     /// Handle resources/list request
-    fn handle_resources_list(&self, params: Option<Value>) -> Result<Value> {
+    fn handle_resources_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
         let cursor = parse_list_cursor(params)?;
 
-        let (resources, next_cursor) = if self.resource_providers.is_empty() {
-            self.resource_registry
-                .list_resources_page(cursor.as_deref(), LIST_PAGE_SIZE)
-        } else {
-            paginate_by(
-                self.merged_resources(),
-                cursor.as_deref(),
-                LIST_PAGE_SIZE,
-                |r| r.uri.as_str(),
-            )
-        };
+        // Filter to what the caller may use *before* paginating, so pages
+        // never contain (or count) hidden entries.
+        let visible = self.visible_resources(auth);
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |r| {
+            r.uri.as_str()
+        });
+        let resources: Vec<ResourceDefinition> = page.into_iter().cloned().collect();
 
         let result = ResourcesListResult {
             resources,
@@ -599,6 +751,43 @@ impl McpService {
         })
     }
 
+    /// Handle resources/templates/list request
+    fn handle_templates_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
+        let cursor = parse_list_cursor(params)?;
+
+        let visible: Vec<&ResourceTemplateDefinition> = self
+            .merged_templates()
+            .iter()
+            .filter(|t| self.config.auth.permits_resource(auth, &t.uri_template))
+            .collect();
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
+            t.uri_template.as_str()
+        });
+        let resource_templates: Vec<ResourceTemplateDefinition> =
+            page.into_iter().cloned().collect();
+
+        let result = ResourceTemplatesListResult {
+            resource_templates,
+            next_cursor,
+        };
+
+        serde_json::to_value(result).map_err(McpError::from)
+    }
+
+    /// Build (or fetch the cached) merged, sorted, deduped list of resource
+    /// templates from all providers (first registered wins on collision).
+    fn merged_templates(&self) -> &[ResourceTemplateDefinition] {
+        self.merged_templates_cache.get_or_init(|| {
+            merge_dedup_sorted(
+                Vec::new(),
+                self.resource_providers
+                    .iter()
+                    .flat_map(|p| p.resource_templates()),
+                |t| t.uri_template.as_str(),
+            )
+        })
+    }
+
     /// Handle resources/read request
     async fn handle_resources_read(
         &self,
@@ -612,17 +801,21 @@ impl McpService {
             })?;
         self.config.auth.authorize_resource(auth, &params.uri)?;
 
-        let content = match self.resource_registry.read_resource(&params.uri).await {
-            Err(McpError::ResourceNotFound(_)) => {
-                dispatch_with_fallback!(
-                    McpError::ResourceNotFound(params.uri.clone()),
-                    &self.resource_providers,
-                    |p| p.read_resource(&params.uri),
-                    McpError::ResourceNotFound(_)
-                )
-            }
-            other => other,
-        }?;
+        let content = auth
+            .scope(async {
+                match self.resource_registry.read_resource(&params.uri).await {
+                    Err(McpError::ResourceNotFound(_)) => {
+                        dispatch_with_fallback!(
+                            McpError::ResourceNotFound(params.uri.clone()),
+                            &self.resource_providers,
+                            |p| p.read_resource(auth, &params.uri),
+                            McpError::ResourceNotFound(_)
+                        )
+                    }
+                    other => other,
+                }
+            })
+            .await?;
 
         let result = ResourceReadResult {
             contents: vec![content],
@@ -632,20 +825,16 @@ impl McpService {
     }
 
     /// Handle prompts/list request
-    fn handle_prompts_list(&self, params: Option<Value>) -> Result<Value> {
+    fn handle_prompts_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
         let cursor = parse_list_cursor(params)?;
 
-        let (prompts, next_cursor) = if self.prompt_providers.is_empty() {
-            self.prompt_registry
-                .list_prompts_page(cursor.as_deref(), LIST_PAGE_SIZE)
-        } else {
-            paginate_by(
-                self.merged_prompts(),
-                cursor.as_deref(),
-                LIST_PAGE_SIZE,
-                |p| p.name.as_str(),
-            )
-        };
+        // Filter to what the caller may use *before* paginating, so pages
+        // never contain (or count) hidden entries.
+        let visible = self.visible_prompts(auth);
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |p| {
+            p.name.as_str()
+        });
+        let prompts: Vec<PromptDefinition> = page.into_iter().cloned().collect();
 
         let result = PromptsListResult {
             prompts,
@@ -682,21 +871,25 @@ impl McpService {
             })?;
         self.config.auth.authorize_prompt(auth, &params.name)?;
 
-        let result = match self
-            .prompt_registry
-            .get_prompt(&params.name, params.arguments.clone())
-            .await
-        {
-            Err(McpError::PromptNotFound(_)) => {
-                dispatch_with_fallback!(
-                    McpError::PromptNotFound(params.name.clone()),
-                    &self.prompt_providers,
-                    |p| p.get_prompt(&params.name, params.arguments.clone()),
-                    McpError::PromptNotFound(_)
-                )
-            }
-            other => other,
-        }?;
+        let result = auth
+            .scope(async {
+                match self
+                    .prompt_registry
+                    .get_prompt(&params.name, params.arguments.clone())
+                    .await
+                {
+                    Err(McpError::PromptNotFound(_)) => {
+                        dispatch_with_fallback!(
+                            McpError::PromptNotFound(params.name.clone()),
+                            &self.prompt_providers,
+                            |p| p.get_prompt(auth, &params.name, params.arguments.clone()),
+                            McpError::PromptNotFound(_)
+                        )
+                    }
+                    other => other,
+                }
+            })
+            .await?;
 
         serde_json::to_value(result).map_err(McpError::from)
     }
@@ -705,6 +898,9 @@ impl McpService {
     /// registry plus every dynamically-registered provider, deduped by name
     /// (registry precedence) and sorted. Mirrors the `prompts/list` JSON-RPC
     /// view.
+    ///
+    /// Unfiltered: not for client-facing responses; use
+    /// [`list_prompts_for`](Self::list_prompts_for) so callers only see what they may use.
     pub fn list_prompts(&self) -> Vec<PromptDefinition> {
         self.merged_prompts().to_vec()
     }
@@ -720,6 +916,9 @@ impl McpService {
     /// `tools/list` JSON-RPC method, so the HTTP `GET /mcp/tools` handler and
     /// `GET /mcp` info counts agree with it. Prefer this over
     /// `self.tools().list_tools()`, which sees only the registry.
+    ///
+    /// Unfiltered: not for client-facing responses; use
+    /// [`list_tools_for`](Self::list_tools_for) so callers only see what they may use.
     pub fn list_tools(&self) -> Vec<ToolDefinition> {
         self.merged_tools().to_vec()
     }
@@ -728,8 +927,52 @@ impl McpService {
     /// registry plus every dynamically-registered provider, deduped by uri
     /// (registry precedence) and sorted. Mirrors the `resources/list`
     /// JSON-RPC view; used by the HTTP GET handlers.
+    ///
+    /// Unfiltered: not for client-facing responses; use
+    /// [`list_resources_for`](Self::list_resources_for) so callers only see what they may use.
     pub fn list_resources(&self) -> Vec<ResourceDefinition> {
         self.merged_resources().to_vec()
+    }
+
+    /// [`list_tools`](Self::list_tools) restricted to the tools `auth` may call.
+    pub fn list_tools_for(&self, auth: &McpAuthContext) -> Vec<ToolDefinition> {
+        self.visible_tools(auth).into_iter().cloned().collect()
+    }
+
+    /// The merged tools `auth` may use, by reference (no cloning).
+    fn visible_tools(&self, auth: &McpAuthContext) -> Vec<&ToolDefinition> {
+        self.merged_tools()
+            .iter()
+            .filter(|t| self.config.auth.permits_tool(auth, &t.name))
+            .collect()
+    }
+
+    /// [`list_resources`](Self::list_resources) restricted to the resources
+    /// `auth` may read.
+    pub fn list_resources_for(&self, auth: &McpAuthContext) -> Vec<ResourceDefinition> {
+        self.visible_resources(auth).into_iter().cloned().collect()
+    }
+
+    /// The merged resources `auth` may use, by reference (no cloning).
+    fn visible_resources(&self, auth: &McpAuthContext) -> Vec<&ResourceDefinition> {
+        self.merged_resources()
+            .iter()
+            .filter(|r| self.config.auth.permits_resource(auth, &r.uri))
+            .collect()
+    }
+
+    /// [`list_prompts`](Self::list_prompts) restricted to the prompts `auth`
+    /// may get.
+    pub fn list_prompts_for(&self, auth: &McpAuthContext) -> Vec<PromptDefinition> {
+        self.visible_prompts(auth).into_iter().cloned().collect()
+    }
+
+    /// The merged prompts `auth` may use, by reference (no cloning).
+    fn visible_prompts(&self, auth: &McpAuthContext) -> Vec<&PromptDefinition> {
+        self.merged_prompts()
+            .iter()
+            .filter(|p| self.config.auth.permits_prompt(auth, &p.name))
+            .collect()
     }
 
     /// Get the tool registry
@@ -885,6 +1128,37 @@ mod tests {
         assert_eq!(result.protocol_version, MCP_PROTOCOL_VERSION);
     }
 
+    async fn initialize_version(params: Option<serde_json::Value>) -> String {
+        let service = test_service();
+        let mut request = JsonRpcRequest::new("initialize");
+        request.params = params;
+        let response = expect_response(service.handle_request(request, &empty_headers()).await);
+        let result: InitializeResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        result.protocol_version
+    }
+
+    #[tokio::test]
+    async fn initialize_echoes_supported_client_version() {
+        let v =
+            initialize_version(Some(serde_json::json!({"protocolVersion": "2025-03-26"}))).await;
+        assert_eq!(v, "2025-03-26");
+    }
+
+    #[tokio::test]
+    async fn initialize_unknown_version_gets_latest() {
+        let v =
+            initialize_version(Some(serde_json::json!({"protocolVersion": "2099-01-01"}))).await;
+        assert_eq!(v, "2025-06-18");
+        assert_eq!(MCP_PROTOCOL_VERSION, "2025-06-18");
+    }
+
+    #[tokio::test]
+    async fn initialize_without_version_gets_latest() {
+        assert_eq!(initialize_version(None).await, "2025-06-18");
+        let v = initialize_version(Some(serde_json::json!({"protocolVersion": 5}))).await;
+        assert_eq!(v, "2025-06-18");
+    }
+
     #[tokio::test]
     async fn test_handle_ping() {
         let service = test_service();
@@ -1024,6 +1298,41 @@ mod tests {
         assert_eq!(service.handle_json(json, &empty_headers()).await, None);
     }
 
+    fn token_service() -> McpService {
+        use crate::auth::ApiTokenAuth;
+        McpService::with_config(McpConfig::new(
+            McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(vec!["good"]))
+                .allow_init_unauthenticated(false),
+        ))
+    }
+
+    /// `handle_json` / `handle_bytes` keep their pre-401 contract: an auth
+    /// failure on a notification is silent (JSON-RPC §4.1)...
+    #[tokio::test]
+    async fn handle_json_auth_failure_on_notification_is_none() {
+        let service = token_service();
+        let json = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert_eq!(service.handle_json(json, &empty_headers()).await, None);
+        // ...while the checked variant still reports it.
+        assert!(matches!(
+            service
+                .handle_bytes_checked(json.as_bytes(), &empty_headers())
+                .await,
+            Err(McpError::Unauthorized(_))
+        ));
+    }
+
+    /// ...and an auth failure on a request keeps that request's own id.
+    #[tokio::test]
+    async fn handle_json_auth_failure_keeps_request_id() {
+        let service = token_service();
+        let json = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+        let body = service.handle_json(json, &empty_headers()).await.unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], 7);
+        assert_eq!(v["error"]["code"], -32001);
+    }
+
     /// The handshake notifications are recognised methods, so a client that
     /// (incorrectly) sends them with an `id` gets a result rather than
     /// `-32601`.
@@ -1066,10 +1375,17 @@ mod tests {
                 name: "echo".to_string(),
                 description: Some("Echoes back the input".to_string()),
                 input_schema: serde_json::json!({"type": "object"}),
+                title: None,
+                annotations: None,
             }]
         }
 
-        async fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolCallResult> {
+        async fn call_tool(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            arguments: Value,
+        ) -> Result<ToolCallResult> {
             if name == "echo" {
                 Ok(ToolCallResult::text(arguments.to_string()))
             } else {
@@ -1091,7 +1407,11 @@ mod tests {
             }]
         }
 
-        async fn read_resource(&self, uri: &str) -> Result<ResourceContent> {
+        async fn read_resource(
+            &self,
+            _auth: &McpAuthContext,
+            uri: &str,
+        ) -> Result<ResourceContent> {
             if uri == "echo://resource" {
                 Ok(ResourceContent::text(uri, "echoed content"))
             } else {
@@ -1149,6 +1469,203 @@ mod tests {
         assert!(result.resources.iter().any(|r| r.uri == "echo://resource"));
     }
 
+    struct ContactTemplateProvider;
+
+    #[async_trait::async_trait]
+    impl McpResourceProvider for ContactTemplateProvider {
+        fn resources(&self) -> Vec<ResourceDefinition> {
+            vec![]
+        }
+
+        fn resource_templates(&self) -> Vec<ResourceTemplateDefinition> {
+            vec![
+                ResourceTemplateDefinition {
+                    uri_template: "crm://contacts/{id}".to_string(),
+                    name: "contact".to_string(),
+                    title: Some("Contact".to_string()),
+                    description: None,
+                    mime_type: Some("application/json".to_string()),
+                },
+                ResourceTemplateDefinition {
+                    uri_template: "crm://accounts/{id}".to_string(),
+                    name: "account".to_string(),
+                    title: None,
+                    description: None,
+                    mime_type: None,
+                },
+            ]
+        }
+
+        async fn read_resource(
+            &self,
+            _auth: &McpAuthContext,
+            uri: &str,
+        ) -> Result<ResourceContent> {
+            // Serve exact expansions only (the pattern providers should copy).
+            if crate::auth::uri_template_matches("crm://contacts/{id}", uri) {
+                Ok(ResourceContent::text(uri, "contact body"))
+            } else {
+                Err(McpError::ResourceNotFound(uri.to_string()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn templates_list_returns_provider_templates() {
+        let service = test_service()
+            .with_resource_provider(Arc::new(EchoResourceProvider))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("resources/templates/list"),
+                    &empty_headers(),
+                )
+                .await,
+        );
+
+        assert!(response.error.is_none());
+        let value = response.result.unwrap();
+        assert!(value.get("nextCursor").is_none());
+        assert_eq!(
+            value["resourceTemplates"][0]["uriTemplate"],
+            "crm://accounts/{id}"
+        );
+        assert_eq!(
+            value["resourceTemplates"][1]["uriTemplate"],
+            "crm://contacts/{id}"
+        );
+        assert_eq!(
+            value["resourceTemplates"][1]["mimeType"],
+            "application/json"
+        );
+        assert_eq!(value["resourceTemplates"][1]["title"], "Contact");
+        let result: ResourceTemplatesListResult = serde_json::from_value(value).unwrap();
+        assert_eq!(result.resource_templates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn templates_list_is_filtered_by_scope_and_anonymous_allowed() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["mcp:read"]),
+        )
+        .allow_list_unauthenticated(true)
+        .require_resource_scopes("crm://contacts/{id}", ["crm:read"]);
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+
+        for headers in [bearer("reader"), empty_headers()] {
+            let response = expect_response(
+                service
+                    .handle_request(JsonRpcRequest::new("resources/templates/list"), &headers)
+                    .await,
+            );
+            let result: ResourceTemplatesListResult =
+                serde_json::from_value(response.result.unwrap()).unwrap();
+            let uris: Vec<_> = result
+                .resource_templates
+                .iter()
+                .map(|t| t.uri_template.as_str())
+                .collect();
+            assert_eq!(uris, vec!["crm://accounts/{id}"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn template_scope_protects_concrete_reads() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new()
+                .add_token_with_scopes("reader", ["mcp:read"])
+                .add_token_with_scopes("crm", ["crm:read"]),
+        )
+        .require_resource_scopes("crm://contacts/{id}", ["crm:read"]);
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+        let read = || {
+            JsonRpcRequest::new("resources/read")
+                .with_params(serde_json::json!({ "uri": "crm://contacts/123" }))
+        };
+
+        let denied = expect_response(service.handle_request(read(), &bearer("reader")).await);
+        assert_eq!(denied.error.unwrap().code, -32003);
+
+        let allowed = expect_response(service.handle_request(read(), &bearer("crm")).await);
+        assert!(allowed.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn template_scope_fails_closed_on_non_expansions() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new()
+                .add_token_with_scopes("reader", ["mcp:read"])
+                .add_token_with_scopes("crm", ["crm:read"]),
+        )
+        .require_resource_scopes("crm://contacts/{id}", ["crm:read"]);
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+        let read = |uri: &str| {
+            JsonRpcRequest::new("resources/read").with_params(serde_json::json!({ "uri": uri }))
+        };
+
+        for uri in [
+            "crm://contacts/123/",
+            "crm://contacts/1/x",
+            "CRM://contacts/1",
+        ] {
+            let denied =
+                expect_response(service.handle_request(read(uri), &bearer("reader")).await);
+            assert_eq!(denied.error.unwrap().code, -32003, "{uri}");
+            // With the scope the scope check passes; the strict provider
+            // then declines the non-expansion itself.
+            let allowed = expect_response(service.handle_request(read(uri), &bearer("crm")).await);
+            assert_ne!(allowed.error.map(|e| e.code), Some(-32003), "{uri}");
+        }
+        let unrelated = expect_response(
+            service
+                .handle_request(read("crm://accounts/1"), &bearer("reader"))
+                .await,
+        );
+        assert_ne!(unrelated.error.map(|e| e.code), Some(-32003));
+    }
+
+    #[tokio::test]
+    async fn templates_list_dispatches_like_resources_list_when_resources_disabled() {
+        // `resources/list` is not gated on `enable_resources` (the flag only
+        // controls the advertised capability); templates match it.
+        let service = McpService::with_config(
+            McpConfig::new(McpAuthConfig::insecure_none()).with_resources(false),
+        )
+        .with_resource_provider(Arc::new(ContactTemplateProvider));
+        for method in ["resources/list", "resources/templates/list"] {
+            let response = expect_response(
+                service
+                    .handle_request(JsonRpcRequest::new(method), &empty_headers())
+                    .await,
+            );
+            assert!(response.error.is_none(), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn templated_uri_read_reaches_provider() {
+        let service = test_service().with_resource_provider(Arc::new(ContactTemplateProvider));
+        let request = JsonRpcRequest::new("resources/read")
+            .with_params(serde_json::json!({ "uri": "crm://contacts/123" }));
+
+        let response = expect_response(service.handle_request(request, &empty_headers()).await);
+
+        assert!(response.error.is_none());
+        let result: ResourceReadResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert_eq!(result.contents[0].uri, "crm://contacts/123");
+    }
+
     #[tokio::test]
     async fn test_resources_read_dispatches_to_provider() {
         let service = test_service().with_resource_provider(Arc::new(EchoResourceProvider));
@@ -1174,10 +1691,17 @@ mod tests {
                 name: self.name.to_string(),
                 description: Some(self.reply.to_string()),
                 input_schema: serde_json::json!({"type": "object"}),
+                title: None,
+                annotations: None,
             }]
         }
 
-        async fn call_tool(&self, name: &str, _arguments: Value) -> Result<ToolCallResult> {
+        async fn call_tool(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<ToolCallResult> {
             if name == self.name {
                 Ok(ToolCallResult::text(self.reply))
             } else {
@@ -1202,7 +1726,11 @@ mod tests {
             }]
         }
 
-        async fn read_resource(&self, uri: &str) -> Result<ResourceContent> {
+        async fn read_resource(
+            &self,
+            _auth: &McpAuthContext,
+            uri: &str,
+        ) -> Result<ResourceContent> {
             if uri == self.uri {
                 Ok(ResourceContent::text(uri, self.reply))
             } else {
@@ -1285,7 +1813,12 @@ mod tests {
             }]
         }
 
-        async fn get_prompt(&self, name: &str, arguments: Value) -> Result<PromptGetResult> {
+        async fn get_prompt(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            arguments: Value,
+        ) -> Result<PromptGetResult> {
             if name == "greeting" {
                 let who = arguments
                     .get("who")
@@ -1430,6 +1963,171 @@ mod tests {
         }
     }
 
+    /// Providers receive the authenticated caller: each echoes `auth.subject`.
+    struct SubjectEchoProvider;
+
+    #[async_trait::async_trait]
+    impl McpToolProvider for SubjectEchoProvider {
+        fn tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "whoami".to_string(),
+                description: None,
+                input_schema: serde_json::json!({"type": "object"}),
+                title: None,
+                annotations: None,
+            }]
+        }
+
+        async fn call_tool(
+            &self,
+            auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<ToolCallResult> {
+            if name == "whoami" {
+                Ok(ToolCallResult::text(
+                    auth.subject.clone().unwrap_or_else(|| "none".to_string()),
+                ))
+            } else {
+                Err(McpError::ToolNotFound(name.to_string()))
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpResourceProvider for SubjectEchoProvider {
+        fn resources(&self) -> Vec<ResourceDefinition> {
+            vec![ResourceDefinition {
+                uri: "who://am-i".to_string(),
+                name: "whoami".to_string(),
+                description: None,
+                mime_type: None,
+            }]
+        }
+
+        async fn read_resource(&self, auth: &McpAuthContext, uri: &str) -> Result<ResourceContent> {
+            if uri == "who://am-i" {
+                Ok(ResourceContent::text(
+                    uri,
+                    auth.subject.clone().unwrap_or_else(|| "none".to_string()),
+                ))
+            } else {
+                Err(McpError::ResourceNotFound(uri.to_string()))
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpPromptProvider for SubjectEchoProvider {
+        fn prompts(&self) -> Vec<PromptDefinition> {
+            vec![PromptDefinition {
+                name: "whoami".to_string(),
+                description: None,
+                arguments: vec![],
+            }]
+        }
+
+        async fn get_prompt(
+            &self,
+            auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<PromptGetResult> {
+            if name == "whoami" {
+                Ok(PromptGetResult::text(
+                    auth.subject.clone().unwrap_or_else(|| "none".to_string()),
+                ))
+            } else {
+                Err(McpError::PromptNotFound(name.to_string()))
+            }
+        }
+    }
+
+    fn subject_echo_service() -> McpService {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(["secret-token"]));
+        let provider = Arc::new(SubjectEchoProvider);
+        McpService::with_config(McpConfig::new(auth).with_prompts(true))
+            .with_tool_provider(provider.clone())
+            .with_resource_provider(provider.clone())
+            .with_prompt_provider(provider)
+    }
+
+    fn bearer(token: &str) -> HashMap<String, String> {
+        let mut h = HashMap::new();
+        h.insert("Authorization".to_string(), format!("Bearer {token}"));
+        h
+    }
+
+    async fn expected_subject(service: &McpService, token: &str) -> String {
+        service
+            .authenticate(&bearer(token), "tools/call")
+            .await
+            .expect("token must authenticate")
+            .subject
+            .expect("api-token context carries a subject")
+    }
+
+    #[tokio::test]
+    async fn provider_receives_authenticated_subject() {
+        let service = subject_echo_service();
+        let subject = expected_subject(&service, "secret-token").await;
+        let headers = bearer("secret-token");
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("tools/call")
+                        .with_params(serde_json::json!({ "name": "whoami", "arguments": {} })),
+                    &headers,
+                )
+                .await,
+        );
+        let result: ToolCallResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["content"][0]["text"],
+            subject
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_provider_receives_authenticated_subject() {
+        let service = subject_echo_service();
+        let subject = expected_subject(&service, "secret-token").await;
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("resources/read")
+                        .with_params(serde_json::json!({ "uri": "who://am-i" })),
+                    &bearer("secret-token"),
+                )
+                .await,
+        );
+        assert_eq!(response.result.unwrap()["contents"][0]["text"], subject);
+    }
+
+    #[tokio::test]
+    async fn prompt_provider_receives_authenticated_subject() {
+        let service = subject_echo_service();
+        let subject = expected_subject(&service, "secret-token").await;
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("prompts/get")
+                        .with_params(serde_json::json!({ "name": "whoami", "arguments": {} })),
+                    &bearer("secret-token"),
+                )
+                .await,
+        );
+        assert_eq!(
+            response.result.unwrap()["messages"][0]["content"]["text"],
+            subject
+        );
+    }
+
     #[test]
     fn host_and_origin_validation() {
         let config = McpConfig::new(McpAuthConfig::insecure_none());
@@ -1455,5 +2153,172 @@ mod tests {
         assert!(!config.origin_allowed(Some("https://app.example.com.evil")));
 
         assert!(config.allow_any_host().host_allowed(Some("anything")));
+    }
+
+    // ---- listings show only what the caller may use ----
+
+    /// A provider exposing a fixed set of tool names; calls succeed.
+    struct NamedTools(Vec<String>);
+
+    #[async_trait::async_trait]
+    impl McpToolProvider for NamedTools {
+        fn tools(&self) -> Vec<ToolDefinition> {
+            self.0
+                .iter()
+                .map(|n| ToolDefinition {
+                    name: n.clone(),
+                    description: None,
+                    input_schema: serde_json::json!({"type": "object"}),
+                    title: None,
+                    annotations: None,
+                })
+                .collect()
+        }
+
+        async fn call_tool(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<ToolCallResult> {
+            Ok(ToolCallResult::text(name.to_string()))
+        }
+    }
+
+    fn scoped_crm_service(names: &[&str]) -> McpService {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["crm:read"]),
+        )
+        .require_tool_scopes("read_x", ["crm:read"])
+        .require_tool_scopes("send_x", ["crm:send"]);
+        McpService::with_config(McpConfig::new(auth)).with_tool_provider(Arc::new(NamedTools(
+            names.iter().map(|n| n.to_string()).collect(),
+        )))
+    }
+
+    async fn list_tool_names(
+        service: &McpService,
+        headers: &HashMap<String, String>,
+        cursor: Option<&str>,
+    ) -> (Vec<String>, Option<String>) {
+        let mut request = JsonRpcRequest::new("tools/list");
+        if let Some(c) = cursor {
+            request = request.with_params(serde_json::json!({ "cursor": c }));
+        }
+        let response = expect_response(service.handle_request(request, headers).await);
+        let result: ToolsListResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        (
+            result.tools.into_iter().map(|t| t.name).collect(),
+            result.next_cursor,
+        )
+    }
+
+    #[tokio::test]
+    async fn tools_list_hides_tools_without_scope() {
+        let service = scoped_crm_service(&["read_x", "send_x"]);
+
+        let (names, _) = list_tool_names(&service, &bearer("reader"), None).await;
+
+        assert_eq!(names, vec!["read_x"]);
+    }
+
+    #[tokio::test]
+    async fn forbidden_tool_call_is_jsonrpc_forbidden_not_401() {
+        let service = scoped_crm_service(&["read_x", "send_x"]);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "send_x", "arguments": {} }
+        })
+        .to_string();
+
+        // `Ok(Some(_))` is an HTTP 200 body; an auth-step failure would be `Err`.
+        let raw = service
+            .handle_bytes_checked(body.as_bytes(), &bearer("reader"))
+            .await
+            .expect("per-tool denial must not be an HTTP-level error")
+            .expect("a request with an id has a response");
+        let response: Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(response["error"]["code"], -32003);
+    }
+
+    #[tokio::test]
+    async fn pagination_counts_only_visible_tools() {
+        let mut names: Vec<String> = (0..150).map(|i| format!("a_visible_{i:03}")).collect();
+        // Interleave hidden names through the sort order.
+        names.extend((0..10).map(|i| format!("a_visible_{:03}_hidden", i * 15)));
+        let hidden: std::collections::HashSet<String> = names
+            .iter()
+            .filter(|n| n.ends_with("_hidden"))
+            .cloned()
+            .collect();
+        use crate::auth::ApiTokenAuth;
+        let mut auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["crm:read"]),
+        );
+        for h in &hidden {
+            auth = auth.require_tool_scopes(h.clone(), ["crm:send"]);
+        }
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_tool_provider(Arc::new(NamedTools(names)));
+
+        let (first, cursor) = list_tool_names(&service, &bearer("reader"), None).await;
+        assert_eq!(first.len(), 100);
+        let cursor = cursor.expect("150 visible tools need a second page");
+        let (second, cursor) = list_tool_names(&service, &bearer("reader"), Some(&cursor)).await;
+        assert_eq!(second.len(), 50);
+        assert_eq!(cursor, None);
+        assert!(first.iter().chain(&second).all(|n| !hidden.contains(n)));
+    }
+
+    #[tokio::test]
+    async fn resources_and_prompts_lists_hide_unauthorized_entries() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["mcp:read"]),
+        )
+        .require_resource_scopes("echo://resource", ["mcp:admin"])
+        .require_prompt_scopes("greeting", ["mcp:admin"]);
+        let service = McpService::with_config(McpConfig::new(auth).with_prompts(true))
+            .with_resource_provider(Arc::new(EchoResourceProvider))
+            .with_prompt_provider(Arc::new(GreetingPromptProvider));
+
+        let resources = expect_response(
+            service
+                .handle_request(JsonRpcRequest::new("resources/list"), &bearer("reader"))
+                .await,
+        );
+        let resources: ResourcesListResult =
+            serde_json::from_value(resources.result.unwrap()).unwrap();
+        assert!(resources.resources.is_empty());
+
+        let prompts = expect_response(
+            service
+                .handle_request(JsonRpcRequest::new("prompts/list"), &bearer("reader"))
+                .await,
+        );
+        let prompts: PromptsListResult = serde_json::from_value(prompts.result.unwrap()).unwrap();
+        assert!(prompts.prompts.is_empty());
+    }
+
+    /// An anonymous caller admitted by `allow_list_unauthenticated` has no
+    /// scopes: scoped tools stay hidden, unscoped ones stay visible.
+    #[tokio::test]
+    async fn anonymous_list_is_filtered_by_scope() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(["t"]))
+            .allow_list_unauthenticated(true)
+            .require_tool_scopes("send_x", ["crm:send"]);
+        let service = McpService::with_config(McpConfig::new(auth)).with_tool_provider(Arc::new(
+            NamedTools(vec!["open_x".to_string(), "send_x".to_string()]),
+        ));
+
+        let (names, _) = list_tool_names(&service, &empty_headers(), None).await;
+
+        assert_eq!(names, vec!["open_x"]);
     }
 }
