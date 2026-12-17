@@ -595,15 +595,6 @@ mod tests {
         }
     }
 
-    /// Build a controller wrapping a service that already has providers
-    /// registered (McpController's own constructors build a fresh service, so
-    /// the test reaches into the private field directly — it's in-crate).
-    fn controller_wrapping(service: McpService) -> McpController {
-        McpController {
-            service: Arc::new(service),
-        }
-    }
-
     fn body_json(resp: &HttpResponse) -> Value {
         serde_json::from_slice(&resp.body).expect("response body should be valid JSON")
     }
@@ -706,7 +697,7 @@ mod tests {
     async fn handle_list_tools_includes_dynamically_registered_provider() {
         let service = McpService::with_config(McpConfig::new(McpAuthConfig::insecure_none()))
             .with_tool_provider(Arc::new(DynToolProvider));
-        let controller = controller_wrapping(service);
+        let controller = McpController::from_service(service);
 
         let resp = controller
             .handle_list_tools(get_request("/mcp/tools"))
@@ -740,7 +731,7 @@ mod tests {
         .require_tool_scopes("dyn_tool", ["crm:send"]);
         let service = McpService::with_config(McpConfig::new(auth))
             .with_tool_provider(Arc::new(DynToolProvider));
-        let controller = controller_wrapping(service);
+        let controller = McpController::from_service(service);
 
         let resp = controller
             .handle_list_tools(get_request_with_auth("/mcp/tools", "Bearer reader"))
@@ -807,7 +798,7 @@ mod tests {
     async fn handle_info_tools_count_includes_dynamically_registered_provider() {
         let service = McpService::with_config(McpConfig::new(McpAuthConfig::insecure_none()))
             .with_tool_provider(Arc::new(DynToolProvider));
-        let controller = controller_wrapping(service);
+        let controller = McpController::from_service(service);
 
         let resp = controller.handle_info(get_request("/mcp")).await.unwrap();
         let json = body_json(&resp);
@@ -835,7 +826,7 @@ mod tests {
             ApiTokenAuth::new().with_tokens(vec!["secret-token"]),
         ));
         let service = McpService::with_config(config).with_tool_provider(Arc::new(DynToolProvider));
-        let controller = controller_wrapping(service);
+        let controller = McpController::from_service(service);
 
         // No Authorization header at all.
         let resp = controller
@@ -881,7 +872,7 @@ mod tests {
             ApiTokenAuth::new().with_tokens(vec!["secret-token"]),
         ));
         let service = McpService::with_config(config).with_tool_provider(Arc::new(DynToolProvider));
-        let controller = controller_wrapping(service);
+        let controller = McpController::from_service(service);
 
         let good_req = |path: &str| get_request_with_auth(path, "Bearer secret-token");
 
@@ -1500,8 +1491,47 @@ mod tests {
         assert_eq!(resp.status, 200);
         let body = body_json(&resp);
         let text = body["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("mcp:read"), "caller scopes missing: {text}");
-        assert!(!text.starts_with('|'), "auth method missing: {text}");
+        assert_eq!(text, "api_token|mcp:read");
+    }
+
+    #[tokio::test]
+    async fn from_service_controller_refuses_bad_credentials_origin_and_host() {
+        let config = McpConfig::new(
+            McpAuthConfig::api_token(
+                ApiTokenAuth::new().add_token_with_scopes("secret-token", ["mcp:read"]),
+            )
+            .allow_init_unauthenticated(false),
+        )
+        .with_allowed_origins(["https://ok.example"])
+        .with_allowed_hosts(["ok.example"]);
+        let controller = McpController::from_service(
+            McpService::with_config(config).with_tool_provider(Arc::new(WhoAmIProvider)),
+        );
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+        let req = post_request(list);
+        assert_eq!(controller.handle_request(req).await.unwrap().status, 401);
+
+        let mut req = post_request(list);
+        req.headers
+            .insert("Authorization", "Bearer wrong".to_string());
+        assert_eq!(controller.handle_request(req).await.unwrap().status, 401);
+
+        let mut req = authed_post(list);
+        req.headers
+            .insert("Origin", "https://evil.example".to_string());
+        req.headers.insert("Host", "ok.example".to_string());
+        match controller.handle_request(req).await {
+            Err(Error::Forbidden(_)) => {}
+            other => panic!("expected Forbidden for Origin, got {other:?}"),
+        }
+
+        let mut req = authed_post(list);
+        req.headers.insert("Host", "evil.example".to_string());
+        match controller.handle_request(req).await {
+            Err(Error::Forbidden(_)) => {}
+            other => panic!("expected Forbidden for Host, got {other:?}"),
+        }
     }
 
     #[tokio::test]
