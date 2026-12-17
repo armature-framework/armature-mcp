@@ -128,7 +128,50 @@ async fn attribute_tool_sees_current_auth() {
     assert_eq!(text.as_deref(), Some(expected.as_str()));
 }
 
+async fn whoami_text(service: &McpService, headers: &HashMap<String, String>) -> String {
+    let request = JsonRpcRequest::new("tools/call").with_params(serde_json::json!({
+        "name": "whoami_attr_tool",
+        "arguments": {}
+    }));
+    let response = service
+        .handle_request(request, headers)
+        .await
+        .expect("response");
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result: ToolCallResult = serde_json::from_value(response.result.unwrap()).unwrap();
+    result
+        .content
+        .iter()
+        .find_map(|item| match item {
+            ContentItem::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("text content")
+}
+
 #[tokio::test]
 async fn current_auth_is_none_outside_dispatch() {
+    let auth = McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(["secret-token"]));
+    let authed = McpService::with_config(McpConfig::new(auth));
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer secret-token".to_string(),
+    );
+    let subject = authed
+        .authenticate(&headers, "tools/call")
+        .await
+        .unwrap()
+        .subject
+        .expect("api-token context carries a subject");
+
+    // An authenticated dispatch really does see the caller...
+    assert_eq!(whoami_text(&authed, &headers).await, subject);
+    // ...but nothing is left behind once it returns.
+    assert!(McpAuthContext::current().is_none());
+
+    // A later, unauthenticated request must not inherit the previous caller.
+    let open = McpService::with_config(McpConfig::new(McpAuthConfig::insecure_none()));
+    assert_eq!(whoami_text(&open, &no_headers()).await, "none");
     assert!(McpAuthContext::current().is_none());
 }
