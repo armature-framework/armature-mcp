@@ -33,7 +33,6 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 ### Changed
 
 - `tools/list`, `resources/list` and `prompts/list` are filtered by the caller's scopes; pagination applies after filtering.
-- `GET /mcp` runs the Origin/Host check once.
 
 ### Notes
 

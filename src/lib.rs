@@ -124,11 +124,13 @@
 //! }
 //! ```
 //!
-//! `#[mcp]` handlers have a fixed `fn(Value)` signature, so they read the
-//! caller with [`McpAuthContext::current()`] (task-local: it is **not**
-//! inherited by `tokio::spawn`, so capture it first):
+//! `#[mcp]` handlers cannot take the caller as a parameter; read it with
+//! [`McpAuthContext::current()`] (task-local: it is **not** inherited by
+//! `tokio::spawn`, so capture it first):
 //!
 //! ```ignore
+//! use armature_mcp::{mcp, McpAuthContext, ToolCallResult};
+//!
 //! #[mcp(name = "whoami", description = "Report the caller")]
 //! async fn whoami(_input: serde_json::Value) -> ToolCallResult {
 //!     let who = McpAuthContext::current().and_then(|a| a.subject);
