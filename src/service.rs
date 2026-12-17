@@ -546,11 +546,11 @@ impl McpService {
         // authorized against `auth_context` as they are dispatched.
         match method {
             "initialize" => self.handle_initialize(params),
-            "tools/list" => self.handle_tools_list(params),
+            "tools/list" => self.handle_tools_list(params, auth_context),
             "tools/call" => self.handle_tools_call(params, auth_context).await,
-            "resources/list" => self.handle_resources_list(params),
+            "resources/list" => self.handle_resources_list(params, auth_context),
             "resources/read" => self.handle_resources_read(params, auth_context).await,
-            "prompts/list" => self.handle_prompts_list(params),
+            "prompts/list" => self.handle_prompts_list(params, auth_context),
             "prompts/get" => self.handle_prompts_get(params, auth_context).await,
             "ping" => Ok(serde_json::json!({})),
             // Handshake/lifecycle notifications every MCP client sends. They
@@ -606,20 +606,15 @@ impl McpService {
     }
 
     /// Handle tools/list request
-    fn handle_tools_list(&self, params: Option<Value>) -> Result<Value> {
+    fn handle_tools_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
         let cursor = parse_list_cursor(params)?;
 
-        let (tools, next_cursor) = if self.tool_providers.is_empty() {
-            self.tool_registry
-                .list_tools_page(cursor.as_deref(), LIST_PAGE_SIZE)
-        } else {
-            paginate_by(
-                self.merged_tools(),
-                cursor.as_deref(),
-                LIST_PAGE_SIZE,
-                |t| t.name.as_str(),
-            )
-        };
+        // Filter to what the caller may use *before* paginating, so pages
+        // never contain (or count) hidden entries.
+        let visible = self.list_tools_for(auth);
+        let (tools, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
+            t.name.as_str()
+        });
 
         let result = ToolsListResult { tools, next_cursor };
 
@@ -677,20 +672,16 @@ impl McpService {
     }
 
     /// Handle resources/list request
-    fn handle_resources_list(&self, params: Option<Value>) -> Result<Value> {
+    fn handle_resources_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
         let cursor = parse_list_cursor(params)?;
 
-        let (resources, next_cursor) = if self.resource_providers.is_empty() {
-            self.resource_registry
-                .list_resources_page(cursor.as_deref(), LIST_PAGE_SIZE)
-        } else {
-            paginate_by(
-                self.merged_resources(),
-                cursor.as_deref(),
-                LIST_PAGE_SIZE,
-                |r| r.uri.as_str(),
-            )
-        };
+        // Filter to what the caller may use *before* paginating, so pages
+        // never contain (or count) hidden entries.
+        let visible = self.list_resources_for(auth);
+        let (resources, next_cursor) =
+            paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
+                t.uri.as_str()
+            });
 
         let result = ResourcesListResult {
             resources,
@@ -751,20 +742,16 @@ impl McpService {
     }
 
     /// Handle prompts/list request
-    fn handle_prompts_list(&self, params: Option<Value>) -> Result<Value> {
+    fn handle_prompts_list(&self, params: Option<Value>, auth: &McpAuthContext) -> Result<Value> {
         let cursor = parse_list_cursor(params)?;
 
-        let (prompts, next_cursor) = if self.prompt_providers.is_empty() {
-            self.prompt_registry
-                .list_prompts_page(cursor.as_deref(), LIST_PAGE_SIZE)
-        } else {
-            paginate_by(
-                self.merged_prompts(),
-                cursor.as_deref(),
-                LIST_PAGE_SIZE,
-                |p| p.name.as_str(),
-            )
-        };
+        // Filter to what the caller may use *before* paginating, so pages
+        // never contain (or count) hidden entries.
+        let visible = self.list_prompts_for(auth);
+        let (prompts, next_cursor) =
+            paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
+                t.name.as_str()
+            });
 
         let result = PromptsListResult {
             prompts,
@@ -853,6 +840,35 @@ impl McpService {
     /// JSON-RPC view; used by the HTTP GET handlers.
     pub fn list_resources(&self) -> Vec<ResourceDefinition> {
         self.merged_resources().to_vec()
+    }
+
+    /// [`list_tools`](Self::list_tools) restricted to the tools `auth` may call.
+    pub fn list_tools_for(&self, auth: &McpAuthContext) -> Vec<ToolDefinition> {
+        self.merged_tools()
+            .iter()
+            .filter(|t| self.config.auth.permits_tool(auth, &t.name))
+            .cloned()
+            .collect()
+    }
+
+    /// [`list_resources`](Self::list_resources) restricted to the resources
+    /// `auth` may read.
+    pub fn list_resources_for(&self, auth: &McpAuthContext) -> Vec<ResourceDefinition> {
+        self.merged_resources()
+            .iter()
+            .filter(|r| self.config.auth.permits_resource(auth, &r.uri))
+            .cloned()
+            .collect()
+    }
+
+    /// [`list_prompts`](Self::list_prompts) restricted to the prompts `auth`
+    /// may get.
+    pub fn list_prompts_for(&self, auth: &McpAuthContext) -> Vec<PromptDefinition> {
+        self.merged_prompts()
+            .iter()
+            .filter(|p| self.config.auth.permits_prompt(auth, &p.name))
+            .cloned()
+            .collect()
     }
 
     /// Get the tool registry
@@ -1799,5 +1815,170 @@ mod tests {
         assert!(!config.origin_allowed(Some("https://app.example.com.evil")));
 
         assert!(config.allow_any_host().host_allowed(Some("anything")));
+    }
+
+    // ---- listings show only what the caller may use ----
+
+    /// A provider exposing a fixed set of tool names; calls succeed.
+    struct NamedTools(Vec<String>);
+
+    #[async_trait::async_trait]
+    impl McpToolProvider for NamedTools {
+        fn tools(&self) -> Vec<ToolDefinition> {
+            self.0
+                .iter()
+                .map(|n| ToolDefinition {
+                    name: n.clone(),
+                    description: None,
+                    input_schema: serde_json::json!({"type": "object"}),
+                })
+                .collect()
+        }
+
+        async fn call_tool(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<ToolCallResult> {
+            Ok(ToolCallResult::text(name.to_string()))
+        }
+    }
+
+    fn scoped_crm_service(names: &[&str]) -> McpService {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["crm:read"]),
+        )
+        .require_tool_scopes("read_x", ["crm:read"])
+        .require_tool_scopes("send_x", ["crm:send"]);
+        McpService::with_config(McpConfig::new(auth)).with_tool_provider(Arc::new(NamedTools(
+            names.iter().map(|n| n.to_string()).collect(),
+        )))
+    }
+
+    async fn list_tool_names(
+        service: &McpService,
+        headers: &HashMap<String, String>,
+        cursor: Option<&str>,
+    ) -> (Vec<String>, Option<String>) {
+        let mut request = JsonRpcRequest::new("tools/list");
+        if let Some(c) = cursor {
+            request = request.with_params(serde_json::json!({ "cursor": c }));
+        }
+        let response = expect_response(service.handle_request(request, headers).await);
+        let result: ToolsListResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        (
+            result.tools.into_iter().map(|t| t.name).collect(),
+            result.next_cursor,
+        )
+    }
+
+    #[tokio::test]
+    async fn tools_list_hides_tools_without_scope() {
+        let service = scoped_crm_service(&["read_x", "send_x"]);
+
+        let (names, _) = list_tool_names(&service, &bearer("reader"), None).await;
+
+        assert_eq!(names, vec!["read_x"]);
+    }
+
+    #[tokio::test]
+    async fn forbidden_tool_call_is_jsonrpc_forbidden_not_401() {
+        let service = scoped_crm_service(&["read_x", "send_x"]);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "send_x", "arguments": {} }
+        })
+        .to_string();
+
+        // `Ok(Some(_))` is an HTTP 200 body; an auth-step failure would be `Err`.
+        let raw = service
+            .handle_bytes_checked(body.as_bytes(), &bearer("reader"))
+            .await
+            .expect("per-tool denial must not be an HTTP-level error")
+            .expect("a request with an id has a response");
+        let response: Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(response["error"]["code"], -32003);
+    }
+
+    #[tokio::test]
+    async fn pagination_counts_only_visible_tools() {
+        let mut names: Vec<String> = (0..150).map(|i| format!("a_visible_{i:03}")).collect();
+        // Interleave hidden names through the sort order.
+        names.extend((0..10).map(|i| format!("a_visible_{:03}_hidden", i * 15)));
+        let hidden: std::collections::HashSet<String> = names
+            .iter()
+            .filter(|n| n.ends_with("_hidden"))
+            .cloned()
+            .collect();
+        use crate::auth::ApiTokenAuth;
+        let mut auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["crm:read"]),
+        );
+        for h in &hidden {
+            auth = auth.require_tool_scopes(h.clone(), ["crm:send"]);
+        }
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_tool_provider(Arc::new(NamedTools(names)));
+
+        let (first, cursor) = list_tool_names(&service, &bearer("reader"), None).await;
+        assert_eq!(first.len(), 100);
+        let cursor = cursor.expect("150 visible tools need a second page");
+        let (second, cursor) = list_tool_names(&service, &bearer("reader"), Some(&cursor)).await;
+        assert_eq!(second.len(), 50);
+        assert_eq!(cursor, None);
+        assert!(first.iter().chain(&second).all(|n| !hidden.contains(n)));
+    }
+
+    #[tokio::test]
+    async fn resources_and_prompts_lists_hide_unauthorized_entries() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["mcp:read"]),
+        )
+        .require_resource_scopes("echo://resource", ["mcp:admin"])
+        .require_prompt_scopes("greeting", ["mcp:admin"]);
+        let service = McpService::with_config(McpConfig::new(auth).with_prompts(true))
+            .with_resource_provider(Arc::new(EchoResourceProvider))
+            .with_prompt_provider(Arc::new(GreetingPromptProvider));
+
+        let resources = expect_response(
+            service
+                .handle_request(JsonRpcRequest::new("resources/list"), &bearer("reader"))
+                .await,
+        );
+        let resources: ResourcesListResult =
+            serde_json::from_value(resources.result.unwrap()).unwrap();
+        assert!(resources.resources.is_empty());
+
+        let prompts = expect_response(
+            service
+                .handle_request(JsonRpcRequest::new("prompts/list"), &bearer("reader"))
+                .await,
+        );
+        let prompts: PromptsListResult = serde_json::from_value(prompts.result.unwrap()).unwrap();
+        assert!(prompts.prompts.is_empty());
+    }
+
+    /// An anonymous caller admitted by `allow_list_unauthenticated` has no
+    /// scopes: scoped tools stay hidden, unscoped ones stay visible.
+    #[tokio::test]
+    async fn anonymous_list_is_filtered_by_scope() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(["t"]))
+            .allow_list_unauthenticated(true)
+            .require_tool_scopes("send_x", ["crm:send"]);
+        let service = McpService::with_config(McpConfig::new(auth)).with_tool_provider(Arc::new(
+            NamedTools(vec!["open_x".to_string(), "send_x".to_string()]),
+        ));
+
+        let (names, _) = list_tool_names(&service, &empty_headers(), None).await;
+
+        assert_eq!(names, vec!["open_x"]);
     }
 }

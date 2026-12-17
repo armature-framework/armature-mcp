@@ -3,7 +3,7 @@
 //! Provides an auto-registering `/mcp` endpoint that handles MCP JSON-RPC requests
 //! with configurable authentication.
 
-use crate::auth::McpAuthConfig;
+use crate::auth::{McpAuthConfig, McpAuthContext};
 use crate::error::McpError;
 use crate::service::{McpConfig, McpService};
 use armature_core::{Error, HttpRequest, HttpResponse};
@@ -188,20 +188,20 @@ impl McpController {
     /// / `allow_init_unauthenticated` escape hatches apply (mirroring the
     /// semantics the JSON-RPC path applies to the equivalent call).
     ///
-    /// `Ok(Some(resp))` is the `401` (with `WWW-Authenticate`) to return as-is;
-    /// `Ok(None)` means the caller may proceed. Origin/Host failures and
+    /// `Ok(Err(resp))` is the `401` (with `WWW-Authenticate`) to return as-is;
+    /// `Ok(Ok(ctx))` means the caller may proceed, with its context. Origin/Host failures and
     /// non-credential authenticator errors are `Err`.
     async fn authenticate_get(
         &self,
         req: &HttpRequest,
         jsonrpc_method: &str,
-    ) -> Result<Option<HttpResponse>, Error> {
+    ) -> Result<Result<McpAuthContext, HttpResponse>, Error> {
         self.check_origin_and_host(req)?;
         let headers: std::collections::HashMap<String, String> = req.headers.clone().into();
         match self.service.authenticate(&headers, jsonrpc_method).await {
-            Ok(_) => Ok(None),
+            Ok(ctx) => Ok(Ok(ctx)),
             Err(e) => match self.auth_failure_response(&e, &headers) {
-                Some(resp) => Ok(Some(resp)),
+                Some(resp) => Ok(Err(resp)),
                 None => {
                     // Detail goes to the log, not to the caller.
                     tracing::error!(error = %e, "MCP authentication failed internally");
@@ -234,14 +234,17 @@ impl McpController {
 
     /// Handle GET /mcp - Returns server info and capabilities
     pub async fn handle_info(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
-        if let Some(denied) = self.authenticate_get(&req, "mcp/info").await? {
-            return Ok(denied);
-        }
+        let auth = match self.authenticate_get(&req, "mcp/info").await? {
+            Ok(auth) => auth,
+            Err(denied) => {
+                return Ok(denied);
+            }
+        };
 
         let config = self.service.config();
-        let tools = self.service.list_tools();
-        let resources = self.service.list_resources();
-        let prompts = self.service.list_prompts();
+        let tools = self.service.list_tools_for(&auth);
+        let resources = self.service.list_resources_for(&auth);
+        let prompts = self.service.list_prompts_for(&auth);
 
         let info = serde_json::json!({
             "name": config.server_name,
@@ -270,11 +273,14 @@ impl McpController {
 
     /// Handle GET /mcp/tools - List all available tools
     pub async fn handle_list_tools(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
-        if let Some(denied) = self.authenticate_get(&req, "tools/list").await? {
-            return Ok(denied);
-        }
+        let auth = match self.authenticate_get(&req, "tools/list").await? {
+            Ok(auth) => auth,
+            Err(denied) => {
+                return Ok(denied);
+            }
+        };
 
-        let tools = self.service.list_tools();
+        let tools = self.service.list_tools_for(&auth);
 
         let response = serde_json::json!({
             "tools": tools
@@ -291,11 +297,14 @@ impl McpController {
 
     /// Handle GET /mcp/resources - List all available resources
     pub async fn handle_list_resources(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
-        if let Some(denied) = self.authenticate_get(&req, "resources/list").await? {
-            return Ok(denied);
-        }
+        let auth = match self.authenticate_get(&req, "resources/list").await? {
+            Ok(auth) => auth,
+            Err(denied) => {
+                return Ok(denied);
+            }
+        };
 
-        let resources = self.service.list_resources();
+        let resources = self.service.list_resources_for(&auth);
 
         let response = serde_json::json!({
             "resources": resources
@@ -575,6 +584,34 @@ mod tests {
                 .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("dyn_tool")),
             "GET /mcp/tools omitted the dynamically-registered provider's tool"
         );
+    }
+
+    /// `GET /mcp/tools` and `GET /mcp` must filter by the caller's scopes,
+    /// like `tools/list` does.
+    #[tokio::test]
+    async fn get_endpoints_list_only_tools_the_caller_may_use() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new().add_token_with_scopes("reader", ["crm:read"]),
+        )
+        .require_tool_scopes("dyn_tool", ["crm:send"]);
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_tool_provider(Arc::new(DynToolProvider));
+        let controller = controller_wrapping(service);
+
+        let resp = controller
+            .handle_list_tools(get_request_with_auth("/mcp/tools", "Bearer reader"))
+            .await
+            .unwrap();
+        let json = body_json(&resp);
+        assert_eq!(json["tools"].as_array().map(Vec::len), Some(0));
+
+        let resp = controller
+            .handle_info(get_request_with_auth("/mcp", "Bearer reader"))
+            .await
+            .unwrap();
+        assert_eq!(body_json(&resp)["tools_count"].as_u64(), Some(0));
     }
 
     #[tokio::test]

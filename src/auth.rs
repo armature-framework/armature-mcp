@@ -752,6 +752,24 @@ impl McpAuthConfig {
     pub fn authorize_prompt(&self, ctx: &McpAuthContext, name: &str) -> Result<()> {
         authorize_scopes(self.prompt_scopes.get(name), ctx, "prompt", name)
     }
+
+    /// Whether `ctx` may call tool `name`; same rule as
+    /// [`authorize_tool`](Self::authorize_tool) without building an error.
+    pub fn permits_tool(&self, ctx: &McpAuthContext, name: &str) -> bool {
+        permits_scopes(self.tool_scopes.get(name), ctx)
+    }
+
+    /// Whether `ctx` may read resource `uri`; same rule as
+    /// [`authorize_resource`](Self::authorize_resource).
+    pub fn permits_resource(&self, ctx: &McpAuthContext, uri: &str) -> bool {
+        permits_scopes(self.resource_scopes.get(uri), ctx)
+    }
+
+    /// Whether `ctx` may get prompt `name`; same rule as
+    /// [`authorize_prompt`](Self::authorize_prompt).
+    pub fn permits_prompt(&self, ctx: &McpAuthContext, name: &str) -> bool {
+        permits_scopes(self.prompt_scopes.get(name), ctx)
+    }
 }
 
 /// A valid credential that lacks a scope the authentication step requires
@@ -760,17 +778,25 @@ fn insufficient_scope(required: &[String]) -> McpError {
     McpError::InsufficientScope(required.to_vec())
 }
 
+fn permits_scopes(required: Option<&Vec<String>>, ctx: &McpAuthContext) -> bool {
+    match required {
+        Some(required) => ctx.has_all_scopes(required),
+        None => true,
+    }
+}
+
 fn authorize_scopes(
     required: Option<&Vec<String>>,
     ctx: &McpAuthContext,
     kind: &str,
     name: &str,
 ) -> Result<()> {
-    match required {
-        Some(required) if !ctx.has_all_scopes(required) => Err(McpError::Forbidden(format!(
+    if permits_scopes(required, ctx) {
+        Ok(())
+    } else {
+        Err(McpError::Forbidden(format!(
             "insufficient scope for {kind} '{name}'"
-        ))),
-        _ => Ok(()),
+        )))
     }
 }
 
