@@ -4,6 +4,7 @@
 //! They are registered at compile time using the `#[mcp]` attribute macro and collected
 //! via the `inventory` crate.
 
+use crate::auth::McpAuthContext;
 use crate::error::{McpError, Result};
 use crate::types::{ToolCallResult, ToolDefinition};
 use async_trait::async_trait;
@@ -96,6 +97,8 @@ impl McpToolEntry {
             name: self.name.to_string(),
             description: self.description.map(|s| s.to_string()),
             input_schema: schema,
+            title: None,
+            annotations: None,
         }
     }
 
@@ -111,8 +114,13 @@ pub trait McpToolProvider: Send + Sync {
     /// Get tool definitions provided by this type
     fn tools(&self) -> Vec<ToolDefinition>;
 
-    /// Call a tool by name
-    async fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolCallResult>;
+    /// Call a tool by name on behalf of the authenticated caller `auth`.
+    async fn call_tool(
+        &self,
+        auth: &McpAuthContext,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolCallResult>;
 }
 
 /// Registry for MCP tools collected at compile time

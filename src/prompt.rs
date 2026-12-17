@@ -6,6 +6,7 @@
 //! via the `inventory` crate, mirroring the tool registry in
 //! [`crate::tool`].
 
+use crate::auth::McpAuthContext;
 use crate::error::{McpError, Result};
 use crate::types::{PromptArgument, PromptDefinition, PromptGetResult};
 use async_trait::async_trait;
@@ -104,8 +105,13 @@ pub trait McpPromptProvider: Send + Sync {
     /// Get prompt definitions provided by this type
     fn prompts(&self) -> Vec<PromptDefinition>;
 
-    /// Render a prompt by name
-    async fn get_prompt(&self, name: &str, arguments: Value) -> Result<PromptGetResult>;
+    /// Render a prompt by name on behalf of the authenticated caller `auth`.
+    async fn get_prompt(
+        &self,
+        auth: &McpAuthContext,
+        name: &str,
+        arguments: Value,
+    ) -> Result<PromptGetResult>;
 }
 
 /// Registry for MCP prompts collected at compile time
