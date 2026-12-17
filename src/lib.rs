@@ -145,10 +145,12 @@
 //!
 //! [`McpResourceProvider::resource_templates`] advertises RFC 6570 level-1
 //! templates via `resources/templates/list`. A scope requirement keyed by a
-//! template also guards concrete reads that match it. **Providers must serve
-//! only exact expansions of their templates**: a URI that is not an exact
-//! expansion (for example a variable containing `/` or dot-segments) is not
-//! covered by template-keyed scopes, so reject it in `read_resource`.
+//! template also guards concrete reads that match it, and fails closed on any
+//! URI starting with the template's literal prefix (the text before the first
+//! `{`; the scheme compares case-insensitively), so `crm://contacts/1/` or
+//! `CRM://contacts/1` need the scope too. A template with an empty prefix
+//! applies to every URI. Providers should still serve only exact expansions
+//! of their templates and reject anything else in `read_resource`.
 //!
 //! # Protocol version
 //!

@@ -770,10 +770,17 @@ impl McpAuthConfig {
     ///
     /// The requirement registered for `uri` itself applies, and so does every
     /// requirement keyed by a URI template (a key containing `{`) that
-    /// matches `uri`; all of them must pass.
+    /// matches `uri` **or** that starts with the template's literal prefix
+    /// (the text before the first `{`; the scheme compares
+    /// case-insensitively, the rest case-sensitively). The prefix rule fails
+    /// closed on URIs that are not exact expansions (`crm://contacts/1/`,
+    /// `CRM://contacts/1`); a template with an empty prefix applies to every
+    /// URI. All applicable requirements must pass.
     pub fn permits_resource(&self, ctx: &McpAuthContext, uri: &str) -> bool {
         self.resource_scopes.iter().all(|(key, required)| {
-            let applies = key == uri || (key.contains('{') && uri_template_matches(key, uri));
+            let applies = key == uri
+                || (key.contains('{')
+                    && (uri_template_matches(key, uri) || template_prefix_applies(key, uri)));
             !applies || ctx.has_all_scopes(required)
         })
     }
@@ -789,6 +796,27 @@ impl McpAuthConfig {
 /// (HTTP `403`, `insufficient_scope`). Never mentions the token.
 fn insufficient_scope(required: &[String]) -> McpError {
     McpError::InsufficientScope(required.to_vec())
+}
+
+/// Whether `uri` starts with the literal prefix of `template` (the text before
+/// its first `{`). The scheme (through `://`, or `:` without `//`) compares
+/// case-insensitively and the remainder case-sensitively; an empty prefix
+/// matches every URI.
+fn template_prefix_applies(template: &str, uri: &str) -> bool {
+    let prefix = template.split('{').next().unwrap_or("");
+    if prefix.is_empty() {
+        return true;
+    }
+    let scheme_len = match prefix.find(':') {
+        Some(colon) if prefix[colon + 1..].starts_with("//") => colon + 3,
+        Some(colon) => colon + 1,
+        None => prefix.len(),
+    };
+    let (scheme, rest) = prefix.split_at(scheme_len);
+    match uri.get(..scheme_len) {
+        Some(head) => head.eq_ignore_ascii_case(scheme) && uri[scheme_len..].starts_with(rest),
+        None => false,
+    }
 }
 
 /// Match `uri` against an RFC 6570 level-1 template: literals must appear in
@@ -1265,11 +1293,21 @@ async fn validate_oauth2_via_userinfo(
         .await
         .map_err(|e| McpError::InvalidRequest(format!("OAuth2 user info request failed: {}", e)))?;
 
-    if !response.status().is_success() {
-        return Err(McpError::Unauthorized(format!(
-            "OAuth2 token rejected by user info endpoint (status {})",
-            response.status().as_u16()
-        )));
+    let status = response.status();
+    if !status.is_success() {
+        // Only 401/403 are verdicts on the credential. Anything else (5xx,
+        // 429, ...) is an endpoint problem and must not read as a bad token.
+        return Err(if matches!(status.as_u16(), 401 | 403) {
+            McpError::Unauthorized(format!(
+                "OAuth2 token rejected by user info endpoint (status {})",
+                status.as_u16()
+            ))
+        } else {
+            McpError::InvalidRequest(format!(
+                "OAuth2 user info endpoint returned status {}",
+                status.as_u16()
+            ))
+        });
     }
 
     let claims = read_json_capped(response).await?;
@@ -1333,10 +1371,9 @@ async fn validate_oauth2_via_introspection(
 
     // RFC 7662: only an explicit `"active": true` means the token is valid.
     if body.get("active").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(McpError::Unauthorized(format!(
-            "OAuth2 token is not active (introspection endpoint: {})",
-            url
-        )));
+        return Err(McpError::Unauthorized(
+            "OAuth2 token is not active".to_string(),
+        ));
     }
     remaining_token_lifetime(&body)?;
 
@@ -1916,6 +1953,94 @@ mod tests {
 
         let result = authenticate_oauth2(&auth, &bearer_headers("bad-token")).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn userinfo_401_and_403_are_credential_verdicts() {
+        for status in [401, 403] {
+            let url = spawn_stub_server(status, "{}").await;
+            let auth = OAuth2Auth::new().with_user_info(url);
+            let err = authenticate_oauth2(&auth, &bearer_headers("bad-token"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, McpError::Unauthorized(_)),
+                "{status}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn userinfo_outage_statuses_are_not_credential_verdicts() {
+        for status in [500, 503, 429] {
+            let url = spawn_stub_server(status, "{}").await;
+            let auth = OAuth2Auth::new().with_user_info(url);
+            let err = authenticate_oauth2(&auth, &bearer_headers("any-token"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, McpError::InvalidRequest(_)),
+                "{status}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn introspection_inactive_message_omits_the_endpoint_url() {
+        let url = spawn_stub_server(200, r#"{"active":false}"#).await;
+        let auth = OAuth2Auth::new().with_introspection(url.clone(), "id", "secret");
+        let err = authenticate_oauth2(&auth, &bearer_headers("revoked"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpError::Unauthorized(_)));
+        assert!(!err.to_string().contains(&url), "{err}");
+    }
+
+    #[test]
+    fn template_scope_applies_to_literal_prefix_and_fails_closed() {
+        let ctx = |scopes: &[&str]| McpAuthContext {
+            subject: None,
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            claims: serde_json::Value::Null,
+            auth_method: "test".to_string(),
+        };
+        let config = McpAuthConfig::insecure_none()
+            .require_resource_scopes("crm://contacts/{id}", ["crm:read"]);
+        let plain = ctx(&["mcp:read"]);
+        let crm = ctx(&["crm:read"]);
+        for uri in [
+            "crm://contacts/123",
+            "crm://contacts/123/",
+            "crm://contacts/1/x",
+            "crm://contacts/",
+            "CRM://contacts/1",
+            "Crm://contacts/1/../2",
+            "crm://contacts/{id}",
+        ] {
+            assert!(
+                !config.permits_resource(&plain, uri),
+                "{uri} must be denied"
+            );
+            assert!(
+                config.permits_resource(&crm, uri),
+                "{uri} allowed with scope"
+            );
+        }
+        for uri in ["crm://accounts/1", "crm://CONTACTS/1", "other://contacts/1"] {
+            assert!(config.permits_resource(&plain, uri), "{uri} unaffected");
+        }
+    }
+
+    #[test]
+    fn template_scope_with_empty_prefix_applies_to_every_uri() {
+        let config = McpAuthConfig::insecure_none().require_resource_scopes("{x}", ["admin"]);
+        let ctx = McpAuthContext {
+            subject: None,
+            scopes: vec![],
+            claims: serde_json::Value::Null,
+            auth_method: "test".to_string(),
+        };
+        assert!(!config.permits_resource(&ctx, "anything://at/all"));
     }
 
     #[tokio::test]

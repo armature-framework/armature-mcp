@@ -38,7 +38,7 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 - `#[mcp]` / `register_mcp_tool!` tools have no title or annotations yet.
 - For OAuth connectors set `allow_init_unauthenticated(false)` so `initialize` returns the `401` that starts discovery (the default is unchanged).
-- Resource providers must serve only exact expansions of their templates; a URI that is not an exact expansion (e.g. a query containing `/` or dot-segments) is not covered by template-keyed scopes.
+- A template-keyed resource scope requirement also applies to any URI starting with the template's literal prefix (the text before the first `{`; scheme compared case-insensitively), so the scope check fails closed on non-expansions such as `crm://contacts/1/` or `CRM://contacts/1`; an empty prefix applies to every URI. Providers should still serve only exact expansions of their templates.
 
 ## [0.7.0] - 2026-12-04
 

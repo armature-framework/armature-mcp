@@ -1473,7 +1473,8 @@ mod tests {
             _auth: &McpAuthContext,
             uri: &str,
         ) -> Result<ResourceContent> {
-            if uri.starts_with("crm://contacts/") {
+            // Serve exact expansions only (the pattern providers should copy).
+            if crate::auth::uri_template_matches("crm://contacts/{id}", uri) {
                 Ok(ResourceContent::text(uri, "contact body"))
             } else {
                 Err(McpError::ResourceNotFound(uri.to_string()))
@@ -1567,6 +1568,43 @@ mod tests {
 
         let allowed = expect_response(service.handle_request(read(), &bearer("crm")).await);
         assert!(allowed.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn template_scope_fails_closed_on_non_expansions() {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(
+            ApiTokenAuth::new()
+                .add_token_with_scopes("reader", ["mcp:read"])
+                .add_token_with_scopes("crm", ["crm:read"]),
+        )
+        .require_resource_scopes("crm://contacts/{id}", ["crm:read"]);
+        let service = McpService::with_config(McpConfig::new(auth))
+            .with_resource_provider(Arc::new(ContactTemplateProvider));
+        let read = |uri: &str| {
+            JsonRpcRequest::new("resources/read").with_params(serde_json::json!({ "uri": uri }))
+        };
+
+        for uri in [
+            "crm://contacts/123/",
+            "crm://contacts/1/x",
+            "CRM://contacts/1",
+        ] {
+            let denied =
+                expect_response(service.handle_request(read(uri), &bearer("reader")).await);
+            assert_eq!(denied.error.unwrap().code, -32003, "{uri}");
+            // With the scope the scope check passes; the strict provider
+            // then declines the non-expansion itself.
+            let allowed = expect_response(service.handle_request(read(uri), &bearer("crm")).await);
+            assert_ne!(allowed.error.map(|e| e.code), Some(-32003), "{uri}");
+        }
+        let unrelated = expect_response(
+            service
+                .handle_request(read("crm://accounts/1"), &bearer("reader"))
+                .await,
+        );
+        assert_ne!(unrelated.error.map(|e| e.code), Some(-32003));
     }
 
     #[tokio::test]
