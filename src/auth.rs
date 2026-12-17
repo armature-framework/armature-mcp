@@ -566,7 +566,28 @@ impl Default for McpAuthContext {
     }
 }
 
+tokio::task_local! {
+    /// The caller of the request currently being dispatched.
+    static CURRENT_AUTH: McpAuthContext;
+}
+
 impl McpAuthContext {
+    /// A clone of the caller for the request being dispatched, or `None`
+    /// outside dispatch.
+    ///
+    /// `#[mcp]` tool handlers have the fixed signature `fn(Value)`, so they
+    /// read the caller through this accessor; provider traits receive it as
+    /// an argument. The value is task-local: work spawned onto another task
+    /// (`tokio::spawn`) does not inherit it, so capture it first.
+    pub fn current() -> Option<McpAuthContext> {
+        CURRENT_AUTH.try_with(Clone::clone).ok()
+    }
+
+    /// Run `fut` with `self` as the current caller (see [`Self::current`]).
+    pub(crate) async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        CURRENT_AUTH.scope(self.clone(), fut).await
+    }
+
     pub fn has_scope(&self, scope: &str) -> bool {
         self.scopes.iter().any(|s| s == scope || s == "*")
     }

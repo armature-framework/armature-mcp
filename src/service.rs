@@ -653,21 +653,25 @@ impl McpService {
             })?;
         self.config.auth.authorize_tool(auth, &params.name)?;
 
-        let result = match self
-            .tool_registry
-            .call_tool(&params.name, params.arguments.clone())
-            .await
-        {
-            Err(McpError::ToolNotFound(_)) => {
-                dispatch_with_fallback!(
-                    McpError::ToolNotFound(params.name.clone()),
-                    &self.tool_providers,
-                    |p| p.call_tool(&params.name, params.arguments.clone()),
-                    McpError::ToolNotFound(_)
-                )
-            }
-            other => other,
-        }?;
+        let result = auth
+            .scope(async {
+                match self
+                    .tool_registry
+                    .call_tool(&params.name, params.arguments.clone())
+                    .await
+                {
+                    Err(McpError::ToolNotFound(_)) => {
+                        dispatch_with_fallback!(
+                            McpError::ToolNotFound(params.name.clone()),
+                            &self.tool_providers,
+                            |p| p.call_tool(auth, &params.name, params.arguments.clone()),
+                            McpError::ToolNotFound(_)
+                        )
+                    }
+                    other => other,
+                }
+            })
+            .await?;
 
         serde_json::to_value(result).map_err(McpError::from)
     }
@@ -723,17 +727,21 @@ impl McpService {
             })?;
         self.config.auth.authorize_resource(auth, &params.uri)?;
 
-        let content = match self.resource_registry.read_resource(&params.uri).await {
-            Err(McpError::ResourceNotFound(_)) => {
-                dispatch_with_fallback!(
-                    McpError::ResourceNotFound(params.uri.clone()),
-                    &self.resource_providers,
-                    |p| p.read_resource(&params.uri),
-                    McpError::ResourceNotFound(_)
-                )
-            }
-            other => other,
-        }?;
+        let content = auth
+            .scope(async {
+                match self.resource_registry.read_resource(&params.uri).await {
+                    Err(McpError::ResourceNotFound(_)) => {
+                        dispatch_with_fallback!(
+                            McpError::ResourceNotFound(params.uri.clone()),
+                            &self.resource_providers,
+                            |p| p.read_resource(auth, &params.uri),
+                            McpError::ResourceNotFound(_)
+                        )
+                    }
+                    other => other,
+                }
+            })
+            .await?;
 
         let result = ResourceReadResult {
             contents: vec![content],
@@ -793,21 +801,25 @@ impl McpService {
             })?;
         self.config.auth.authorize_prompt(auth, &params.name)?;
 
-        let result = match self
-            .prompt_registry
-            .get_prompt(&params.name, params.arguments.clone())
-            .await
-        {
-            Err(McpError::PromptNotFound(_)) => {
-                dispatch_with_fallback!(
-                    McpError::PromptNotFound(params.name.clone()),
-                    &self.prompt_providers,
-                    |p| p.get_prompt(&params.name, params.arguments.clone()),
-                    McpError::PromptNotFound(_)
-                )
-            }
-            other => other,
-        }?;
+        let result = auth
+            .scope(async {
+                match self
+                    .prompt_registry
+                    .get_prompt(&params.name, params.arguments.clone())
+                    .await
+                {
+                    Err(McpError::PromptNotFound(_)) => {
+                        dispatch_with_fallback!(
+                            McpError::PromptNotFound(params.name.clone()),
+                            &self.prompt_providers,
+                            |p| p.get_prompt(auth, &params.name, params.arguments.clone()),
+                            McpError::PromptNotFound(_)
+                        )
+                    }
+                    other => other,
+                }
+            })
+            .await?;
 
         serde_json::to_value(result).map_err(McpError::from)
     }
@@ -1215,7 +1227,12 @@ mod tests {
             }]
         }
 
-        async fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolCallResult> {
+        async fn call_tool(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            arguments: Value,
+        ) -> Result<ToolCallResult> {
             if name == "echo" {
                 Ok(ToolCallResult::text(arguments.to_string()))
             } else {
@@ -1237,7 +1254,11 @@ mod tests {
             }]
         }
 
-        async fn read_resource(&self, uri: &str) -> Result<ResourceContent> {
+        async fn read_resource(
+            &self,
+            _auth: &McpAuthContext,
+            uri: &str,
+        ) -> Result<ResourceContent> {
             if uri == "echo://resource" {
                 Ok(ResourceContent::text(uri, "echoed content"))
             } else {
@@ -1323,7 +1344,12 @@ mod tests {
             }]
         }
 
-        async fn call_tool(&self, name: &str, _arguments: Value) -> Result<ToolCallResult> {
+        async fn call_tool(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<ToolCallResult> {
             if name == self.name {
                 Ok(ToolCallResult::text(self.reply))
             } else {
@@ -1348,7 +1374,11 @@ mod tests {
             }]
         }
 
-        async fn read_resource(&self, uri: &str) -> Result<ResourceContent> {
+        async fn read_resource(
+            &self,
+            _auth: &McpAuthContext,
+            uri: &str,
+        ) -> Result<ResourceContent> {
             if uri == self.uri {
                 Ok(ResourceContent::text(uri, self.reply))
             } else {
@@ -1431,7 +1461,12 @@ mod tests {
             }]
         }
 
-        async fn get_prompt(&self, name: &str, arguments: Value) -> Result<PromptGetResult> {
+        async fn get_prompt(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            arguments: Value,
+        ) -> Result<PromptGetResult> {
             if name == "greeting" {
                 let who = arguments
                     .get("who")
@@ -1574,6 +1609,169 @@ mod tests {
                 allowed.error
             );
         }
+    }
+
+    /// Providers receive the authenticated caller: each echoes `auth.subject`.
+    struct SubjectEchoProvider;
+
+    #[async_trait::async_trait]
+    impl McpToolProvider for SubjectEchoProvider {
+        fn tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "whoami".to_string(),
+                description: None,
+                input_schema: serde_json::json!({"type": "object"}),
+            }]
+        }
+
+        async fn call_tool(
+            &self,
+            auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<ToolCallResult> {
+            if name == "whoami" {
+                Ok(ToolCallResult::text(
+                    auth.subject.clone().unwrap_or_else(|| "none".to_string()),
+                ))
+            } else {
+                Err(McpError::ToolNotFound(name.to_string()))
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpResourceProvider for SubjectEchoProvider {
+        fn resources(&self) -> Vec<ResourceDefinition> {
+            vec![ResourceDefinition {
+                uri: "who://am-i".to_string(),
+                name: "whoami".to_string(),
+                description: None,
+                mime_type: None,
+            }]
+        }
+
+        async fn read_resource(&self, auth: &McpAuthContext, uri: &str) -> Result<ResourceContent> {
+            if uri == "who://am-i" {
+                Ok(ResourceContent::text(
+                    uri,
+                    auth.subject.clone().unwrap_or_else(|| "none".to_string()),
+                ))
+            } else {
+                Err(McpError::ResourceNotFound(uri.to_string()))
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpPromptProvider for SubjectEchoProvider {
+        fn prompts(&self) -> Vec<PromptDefinition> {
+            vec![PromptDefinition {
+                name: "whoami".to_string(),
+                description: None,
+                arguments: vec![],
+            }]
+        }
+
+        async fn get_prompt(
+            &self,
+            auth: &McpAuthContext,
+            name: &str,
+            _arguments: Value,
+        ) -> Result<PromptGetResult> {
+            if name == "whoami" {
+                Ok(PromptGetResult::text(
+                    auth.subject.clone().unwrap_or_else(|| "none".to_string()),
+                ))
+            } else {
+                Err(McpError::PromptNotFound(name.to_string()))
+            }
+        }
+    }
+
+    fn subject_echo_service() -> McpService {
+        use crate::auth::ApiTokenAuth;
+
+        let auth = McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(["secret-token"]));
+        let provider = Arc::new(SubjectEchoProvider);
+        McpService::with_config(McpConfig::new(auth).with_prompts(true))
+            .with_tool_provider(provider.clone())
+            .with_resource_provider(provider.clone())
+            .with_prompt_provider(provider)
+    }
+
+    fn bearer(token: &str) -> HashMap<String, String> {
+        let mut h = HashMap::new();
+        h.insert("Authorization".to_string(), format!("Bearer {token}"));
+        h
+    }
+
+    async fn expected_subject(service: &McpService, token: &str) -> String {
+        service
+            .authenticate(&bearer(token), "tools/call")
+            .await
+            .expect("token must authenticate")
+            .subject
+            .expect("api-token context carries a subject")
+    }
+
+    #[tokio::test]
+    async fn provider_receives_authenticated_subject() {
+        let service = subject_echo_service();
+        let subject = expected_subject(&service, "secret-token").await;
+        let headers = bearer("secret-token");
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("tools/call")
+                        .with_params(serde_json::json!({ "name": "whoami", "arguments": {} })),
+                    &headers,
+                )
+                .await,
+        );
+        let result: ToolCallResult = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["content"][0]["text"],
+            subject
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_provider_receives_authenticated_subject() {
+        let service = subject_echo_service();
+        let subject = expected_subject(&service, "secret-token").await;
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("resources/read")
+                        .with_params(serde_json::json!({ "uri": "who://am-i" })),
+                    &bearer("secret-token"),
+                )
+                .await,
+        );
+        assert_eq!(response.result.unwrap()["contents"][0]["text"], subject);
+    }
+
+    #[tokio::test]
+    async fn prompt_provider_receives_authenticated_subject() {
+        let service = subject_echo_service();
+        let subject = expected_subject(&service, "secret-token").await;
+
+        let response = expect_response(
+            service
+                .handle_request(
+                    JsonRpcRequest::new("prompts/get")
+                        .with_params(serde_json::json!({ "name": "whoami", "arguments": {} })),
+                    &bearer("secret-token"),
+                )
+                .await,
+        );
+        assert_eq!(
+            response.result.unwrap()["messages"][0]["content"]["text"],
+            subject
+        );
     }
 
     #[test]

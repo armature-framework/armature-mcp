@@ -9,8 +9,8 @@
 
 use armature_mcp::mcp;
 use armature_mcp::{
-    ContentItem, JsonRpcRequest, McpAuthConfig, McpConfig, McpService, ToolCallResult,
-    ToolsListResult,
+    ApiTokenAuth, ContentItem, JsonRpcRequest, McpAuthConfig, McpAuthContext, McpConfig,
+    McpService, ToolCallResult, ToolsListResult,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -81,4 +81,54 @@ async fn mcp_attribute_tool_dispatches_via_tools_call() {
         _ => None,
     });
     assert_eq!(text.as_deref(), Some("Hello, Ada!"));
+}
+
+#[mcp(
+    name = "whoami_attr_tool",
+    description = "Returns the calling subject (integration-test tool)"
+)]
+async fn whoami_attr_tool(_input: serde_json::Value) -> ToolCallResult {
+    ToolCallResult::text(
+        McpAuthContext::current()
+            .and_then(|c| c.subject)
+            .unwrap_or_else(|| "none".to_string()),
+    )
+}
+
+#[tokio::test]
+async fn attribute_tool_sees_current_auth() {
+    let auth = McpAuthConfig::api_token(ApiTokenAuth::new().with_tokens(["secret-token"]));
+    let service = McpService::with_config(McpConfig::new(auth));
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer secret-token".to_string(),
+    );
+    let expected = service
+        .authenticate(&headers, "tools/call")
+        .await
+        .unwrap()
+        .subject
+        .expect("api-token context carries a subject");
+
+    let request = JsonRpcRequest::new("tools/call").with_params(serde_json::json!({
+        "name": "whoami_attr_tool",
+        "arguments": {}
+    }));
+    let response = service
+        .handle_request(request, &headers)
+        .await
+        .expect("response");
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result: ToolCallResult = serde_json::from_value(response.result.unwrap()).unwrap();
+    let text = result.content.iter().find_map(|item| match item {
+        ContentItem::Text { text } => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(text.as_deref(), Some(expected.as_str()));
+}
+
+#[tokio::test]
+async fn current_auth_is_none_outside_dispatch() {
+    assert!(McpAuthContext::current().is_none());
 }

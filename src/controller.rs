@@ -410,6 +410,7 @@ impl McpRouterExt for armature_core::routing::Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::McpAuthContext;
     use crate::error::{McpError, Result as McpResult};
     use crate::tool::McpToolProvider;
     use crate::types::{ToolCallResult, ToolDefinition};
@@ -430,7 +431,12 @@ mod tests {
             }]
         }
 
-        async fn call_tool(&self, name: &str, arguments: Value) -> McpResult<ToolCallResult> {
+        async fn call_tool(
+            &self,
+            _auth: &McpAuthContext,
+            name: &str,
+            arguments: Value,
+        ) -> McpResult<ToolCallResult> {
             if name == "dyn_tool" {
                 Ok(ToolCallResult::text(arguments.to_string()))
             } else {
