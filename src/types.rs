@@ -185,6 +185,7 @@ pub struct ToolDefinition {
 
 impl ToolDefinition {
     /// Create a tool definition with no title or annotations.
+    #[must_use]
     pub fn new(
         name: impl Into<String>,
         description: Option<impl Into<String>>,
@@ -218,20 +219,29 @@ impl ToolDefinition {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolAnnotations {
+    /// Human-readable title for the tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// If `true`, the tool does not modify its environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only_hint: Option<bool>,
+    /// If `true`, the tool may perform destructive updates (meaningful only
+    /// when `read_only_hint` is not `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destructive_hint: Option<bool>,
+    /// If `true`, repeating the call with the same arguments has no
+    /// additional effect (meaningful only when `read_only_hint` is not `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotent_hint: Option<bool>,
+    /// If `true`, the tool may interact with an open world of external
+    /// entities (e.g. the web) rather than a closed domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_world_hint: Option<bool>,
 }
 
 impl ToolAnnotations {
-    /// A tool that does not modify its environment.
+    /// A tool that does not modify its environment (`readOnlyHint: true`).
+    #[must_use]
     pub fn read_only() -> Self {
         Self {
             read_only_hint: Some(true),
@@ -239,7 +249,9 @@ impl ToolAnnotations {
         }
     }
 
-    /// A tool that may perform destructive updates.
+    /// A tool that may perform destructive updates (`readOnlyHint: false`,
+    /// `destructiveHint: true`).
+    #[must_use]
     pub fn destructive() -> Self {
         Self {
             read_only_hint: Some(false),
@@ -248,14 +260,16 @@ impl ToolAnnotations {
         }
     }
 
-    /// Set the idempotent hint.
+    /// Set `idempotentHint`: whether repeated identical calls have no
+    /// additional effect.
     #[must_use]
     pub fn idempotent(mut self, value: bool) -> Self {
         self.idempotent_hint = Some(value);
         self
     }
 
-    /// Set the open-world hint.
+    /// Set `openWorldHint`: whether the tool interacts with external
+    /// entities outside a closed domain.
     #[must_use]
     pub fn open_world(mut self, value: bool) -> Self {
         self.open_world_hint = Some(value);
@@ -562,5 +576,13 @@ mod tests {
         let def = ToolDefinition::new("x", None::<&str>, json!({}));
         let v = serde_json::to_value(&def).unwrap();
         assert!(v.get("title").is_none() && v.get("annotations").is_none());
+    }
+
+    #[test]
+    fn legacy_tool_json_without_title_or_annotations_deserializes() {
+        let def: ToolDefinition =
+            serde_json::from_value(json!({"name": "x", "inputSchema": {}})).unwrap();
+        assert!(def.title.is_none());
+        assert!(def.annotations.is_none());
     }
 }
