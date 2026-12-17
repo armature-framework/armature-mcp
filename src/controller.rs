@@ -188,20 +188,21 @@ impl McpController {
     /// / `allow_init_unauthenticated` escape hatches apply (mirroring the
     /// semantics the JSON-RPC path applies to the equivalent call).
     ///
-    /// `Ok(Err(resp))` is the `401` (with `WWW-Authenticate`) to return as-is;
-    /// `Ok(Ok(ctx))` means the caller may proceed, with its context. Origin/Host failures and
-    /// non-credential authenticator errors are `Err`.
+    /// [`GetAuth::Rejected`] is the `401` (with `WWW-Authenticate`) to return
+    /// as-is; [`GetAuth::Authorized`] means the caller may proceed, with its
+    /// context. Origin/Host failures and non-credential authenticator errors
+    /// are `Err`.
     async fn authenticate_get(
         &self,
         req: &HttpRequest,
         jsonrpc_method: &str,
-    ) -> Result<Result<McpAuthContext, HttpResponse>, Error> {
+    ) -> Result<GetAuth, Error> {
         self.check_origin_and_host(req)?;
         let headers: std::collections::HashMap<String, String> = req.headers.clone().into();
         match self.service.authenticate(&headers, jsonrpc_method).await {
-            Ok(ctx) => Ok(Ok(ctx)),
+            Ok(ctx) => Ok(GetAuth::Authorized(ctx)),
             Err(e) => match self.auth_failure_response(&e, &headers) {
-                Some(resp) => Ok(Err(resp)),
+                Some(resp) => Ok(GetAuth::Rejected(resp)),
                 None => {
                     // Detail goes to the log, not to the caller.
                     tracing::error!(error = %e, "MCP authentication failed internally");
@@ -235,8 +236,8 @@ impl McpController {
     /// Handle GET /mcp - Returns server info and capabilities
     pub async fn handle_info(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
         let auth = match self.authenticate_get(&req, "mcp/info").await? {
-            Ok(auth) => auth,
-            Err(denied) => {
+            GetAuth::Authorized(auth) => auth,
+            GetAuth::Rejected(denied) => {
                 return Ok(denied);
             }
         };
@@ -274,8 +275,8 @@ impl McpController {
     /// Handle GET /mcp/tools - List all available tools
     pub async fn handle_list_tools(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
         let auth = match self.authenticate_get(&req, "tools/list").await? {
-            Ok(auth) => auth,
-            Err(denied) => {
+            GetAuth::Authorized(auth) => auth,
+            GetAuth::Rejected(denied) => {
                 return Ok(denied);
             }
         };
@@ -298,8 +299,8 @@ impl McpController {
     /// Handle GET /mcp/resources - List all available resources
     pub async fn handle_list_resources(&self, req: HttpRequest) -> Result<HttpResponse, Error> {
         let auth = match self.authenticate_get(&req, "resources/list").await? {
-            Ok(auth) => auth,
-            Err(denied) => {
+            GetAuth::Authorized(auth) => auth,
+            GetAuth::Rejected(denied) => {
                 return Ok(denied);
             }
         };
@@ -318,6 +319,14 @@ impl McpController {
                     .into_bytes(),
             ))
     }
+}
+
+/// Outcome of authenticating a GET request.
+enum GetAuth {
+    /// The caller may proceed, with its authenticated context.
+    Authorized(McpAuthContext),
+    /// The response (`401` + challenge) to return as-is.
+    Rejected(HttpResponse),
 }
 
 /// Escape a value for use inside a quoted-string header parameter.

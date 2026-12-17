@@ -611,10 +611,11 @@ impl McpService {
 
         // Filter to what the caller may use *before* paginating, so pages
         // never contain (or count) hidden entries.
-        let visible = self.list_tools_for(auth);
-        let (tools, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
+        let visible = self.visible_tools(auth);
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
             t.name.as_str()
         });
+        let tools: Vec<ToolDefinition> = page.into_iter().cloned().collect();
 
         let result = ToolsListResult { tools, next_cursor };
 
@@ -677,11 +678,11 @@ impl McpService {
 
         // Filter to what the caller may use *before* paginating, so pages
         // never contain (or count) hidden entries.
-        let visible = self.list_resources_for(auth);
-        let (resources, next_cursor) =
-            paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
-                t.uri.as_str()
-            });
+        let visible = self.visible_resources(auth);
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |r| {
+            r.uri.as_str()
+        });
+        let resources: Vec<ResourceDefinition> = page.into_iter().cloned().collect();
 
         let result = ResourcesListResult {
             resources,
@@ -747,11 +748,11 @@ impl McpService {
 
         // Filter to what the caller may use *before* paginating, so pages
         // never contain (or count) hidden entries.
-        let visible = self.list_prompts_for(auth);
-        let (prompts, next_cursor) =
-            paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |t| {
-                t.name.as_str()
-            });
+        let visible = self.visible_prompts(auth);
+        let (page, next_cursor) = paginate_by(&visible, cursor.as_deref(), LIST_PAGE_SIZE, |p| {
+            p.name.as_str()
+        });
+        let prompts: Vec<PromptDefinition> = page.into_iter().cloned().collect();
 
         let result = PromptsListResult {
             prompts,
@@ -815,6 +816,9 @@ impl McpService {
     /// registry plus every dynamically-registered provider, deduped by name
     /// (registry precedence) and sorted. Mirrors the `prompts/list` JSON-RPC
     /// view.
+    ///
+    /// Unfiltered: not for client-facing responses; use
+    /// [`list_prompts_for`](Self::list_prompts_for) so callers only see what they may use.
     pub fn list_prompts(&self) -> Vec<PromptDefinition> {
         self.merged_prompts().to_vec()
     }
@@ -830,6 +834,9 @@ impl McpService {
     /// `tools/list` JSON-RPC method, so the HTTP `GET /mcp/tools` handler and
     /// `GET /mcp` info counts agree with it. Prefer this over
     /// `self.tools().list_tools()`, which sees only the registry.
+    ///
+    /// Unfiltered: not for client-facing responses; use
+    /// [`list_tools_for`](Self::list_tools_for) so callers only see what they may use.
     pub fn list_tools(&self) -> Vec<ToolDefinition> {
         self.merged_tools().to_vec()
     }
@@ -838,36 +845,51 @@ impl McpService {
     /// registry plus every dynamically-registered provider, deduped by uri
     /// (registry precedence) and sorted. Mirrors the `resources/list`
     /// JSON-RPC view; used by the HTTP GET handlers.
+    ///
+    /// Unfiltered: not for client-facing responses; use
+    /// [`list_resources_for`](Self::list_resources_for) so callers only see what they may use.
     pub fn list_resources(&self) -> Vec<ResourceDefinition> {
         self.merged_resources().to_vec()
     }
 
     /// [`list_tools`](Self::list_tools) restricted to the tools `auth` may call.
     pub fn list_tools_for(&self, auth: &McpAuthContext) -> Vec<ToolDefinition> {
+        self.visible_tools(auth).into_iter().cloned().collect()
+    }
+
+    /// The merged tools `auth` may use, by reference (no cloning).
+    fn visible_tools(&self, auth: &McpAuthContext) -> Vec<&ToolDefinition> {
         self.merged_tools()
             .iter()
             .filter(|t| self.config.auth.permits_tool(auth, &t.name))
-            .cloned()
             .collect()
     }
 
     /// [`list_resources`](Self::list_resources) restricted to the resources
     /// `auth` may read.
     pub fn list_resources_for(&self, auth: &McpAuthContext) -> Vec<ResourceDefinition> {
+        self.visible_resources(auth).into_iter().cloned().collect()
+    }
+
+    /// The merged resources `auth` may use, by reference (no cloning).
+    fn visible_resources(&self, auth: &McpAuthContext) -> Vec<&ResourceDefinition> {
         self.merged_resources()
             .iter()
             .filter(|r| self.config.auth.permits_resource(auth, &r.uri))
-            .cloned()
             .collect()
     }
 
     /// [`list_prompts`](Self::list_prompts) restricted to the prompts `auth`
     /// may get.
     pub fn list_prompts_for(&self, auth: &McpAuthContext) -> Vec<PromptDefinition> {
+        self.visible_prompts(auth).into_iter().cloned().collect()
+    }
+
+    /// The merged prompts `auth` may use, by reference (no cloning).
+    fn visible_prompts(&self, auth: &McpAuthContext) -> Vec<&PromptDefinition> {
         self.merged_prompts()
             .iter()
             .filter(|p| self.config.auth.permits_prompt(auth, &p.name))
-            .cloned()
             .collect()
     }
 
